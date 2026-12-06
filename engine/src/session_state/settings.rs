@@ -243,8 +243,8 @@ impl Settings {
     /// variable stays as a fallback so a user's existing shell setup keeps
     /// working. The provider-specific one wins because the host is authoritative
     /// about which vendor this session is talking to.
-    pub fn api_key(&self) -> String {
-        std::env::var("KIRI_PROVIDER_KEY")
+    pub fn api_key(&self) -> crate::secret::SecretString {
+        let raw = std::env::var("KIRI_PROVIDER_KEY")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
@@ -252,7 +252,8 @@ impl Settings {
             // `merged["apiKey"]` already carries the KIRI_MODEL_KEY env
             // override applied in `load`, so env still outranks the file.
             .or_else(|| self.str("apiKey"))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        crate::secret::SecretString::new(raw)
     }
 
     /// Wire protocol of the configured endpoint. `KIRI_PROVIDER_KIND` is the
@@ -476,7 +477,7 @@ mod tests {
             disallowed_tools: None,
             session_id: "test".into(),
             one_shot_prompt: None,
-            api_key: String::new(),
+            api_key: crate::secret::SecretString::default(),
             base_url: String::new(),
             provider_kind: crate::api::ProviderKind::Anthropic,
         };

@@ -135,7 +135,7 @@ pub async fn grep(rt: &Arc<Runtime>, input: &Value) -> ToolResult {
     }
 }
 
-fn shell_command(shell: &str, command: &str) -> tokio::process::Command {
+pub(crate) fn shell_command(shell: &str, command: &str) -> tokio::process::Command {
     if shell == "bash" {
         let mut c = tokio::process::Command::new("bash");
         c.arg("-lc").arg(command);
@@ -207,17 +207,30 @@ fn is_allowed_env(name: &str) -> bool {
 /// `env_clear` at the call site is the part that matters. Filtering an
 /// inherited environment leaves the door open every time a new credential
 /// variable is invented; an allowlist fails closed.
-fn safe_env_from<I>(vars: I) -> Vec<(String, String)>
+fn safe_env_from_with_extra<I>(vars: I, extra_allowlist: &[String]) -> Vec<(String, String)>
 where
     I: IntoIterator<Item = (String, String)>,
 {
     let mut out: Vec<(String, String)> = vars
         .into_iter()
-        .filter(|(name, _)| !is_secret_env(name) && is_allowed_env(name))
+        .filter(|(name, _)| {
+            !is_secret_env(name)
+                && (is_allowed_env(name)
+                    || extra_allowlist
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(name)))
+        })
         .collect();
     // Mark the child as running under kiri so a hook or script can branch on it.
     out.push(("KIRI".to_string(), "1".to_string()));
     out
+}
+
+fn safe_env_from<I>(vars: I) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    safe_env_from_with_extra(vars, &[])
 }
 
 /// Apply the allowlist to a command, clearing whatever it inherited first.
@@ -225,6 +238,20 @@ where
 /// Public so hooks (which are user shell scripts too) reuse the same policy
 /// rather than each spawning site re-deciding what a credential looks like.
 pub(crate) fn apply_safe_env(cmd: &mut tokio::process::Command) {
+    apply_safe_env_with_extra(cmd, &[]);
+}
+
+pub(crate) fn apply_safe_env_with_extra(
+    cmd: &mut tokio::process::Command,
+    extra_allowlist: &[String],
+) {
+    cmd.env_clear();
+    for (name, value) in safe_env_from_with_extra(std::env::vars(), extra_allowlist) {
+        cmd.env(name, value);
+    }
+}
+
+pub(crate) fn apply_safe_env_std(cmd: &mut std::process::Command) {
     cmd.env_clear();
     for (name, value) in safe_env_from(std::env::vars()) {
         cmd.env(name, value);
@@ -254,22 +281,87 @@ pub async fn bash(rt: &Arc<Runtime>, input: &Value) -> ToolResult {
         .unwrap_or(if cfg!(windows) { "powershell" } else { "bash" })
         .to_string();
     let cwd = rt.cwd();
+    let sandbox_cfg = {
+        let s = rt.settings();
+        crate::exec::sandbox::SandboxConfig::from_settings(&s, &cwd)
+    };
+    let extra_env_allow: Vec<String> = rt
+        .settings()
+        .get("envAllowlist")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let use_sandbox = if sandbox_cfg.enabled {
+        if let Some(hit) =
+            crate::exec::sandbox::check_denied_paths(&command, &sandbox_cfg.denied_paths)
+        {
+            if !sandbox_cfg.is_excluded(&command) {
+                return ToolResult::err(format!(
+                    "Bash: sandbox blocked access to denied path `{hit}`"
+                ));
+            }
+        }
+        !sandbox_cfg.is_excluded(&command)
+    } else {
+        false
+    };
 
     if background {
         return background_start(rt, &command, &cwd, &want_shell).await;
     }
 
-    let mut cmd = shell_command(&want_shell, &command);
+    let backend = crate::exec::sandbox::detect_backend();
+    if use_sandbox && !backend.is_available() {
+        let msg = match &backend {
+            crate::exec::sandbox::SandboxBackend::Unavailable(reason) => reason.clone(),
+            _ => "sandbox unavailable".to_string(),
+        };
+        rt.system(
+            "informational",
+            json!({
+                "level": if sandbox_cfg.fail_if_unavailable { "error" } else { "warning" },
+                "message": format!("Bash sandbox unavailable: {msg}"),
+            }),
+        );
+        if sandbox_cfg.fail_if_unavailable || !sandbox_cfg.allow_unsandboxed_fallback {
+            return ToolResult::err(format!("Bash: sandbox unavailable: {msg}"));
+        }
+    } else if use_sandbox && !backend.has_full_fs_isolation() {
+        rt.system(
+            "informational",
+            json!({
+                "level": "info",
+                "message": format!("Bash running with partial/advisory isolation ({}): kernel FS isolation unavailable on this OS", backend.name()),
+            }),
+        );
+    }
+
+    let mut cmd = if use_sandbox && backend.is_available() {
+        crate::exec::sandbox::wrap_shell_command(&backend, &sandbox_cfg, &want_shell, &command)
+    } else {
+        shell_command(&want_shell, &command)
+    };
     cmd.current_dir(&cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    apply_safe_env(&mut cmd);
+    apply_safe_env_with_extra(&mut cmd, &extra_env_allow);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return ToolResult::err(format!("Bash: spawn failed: {e}")),
+    };
+    let _job_guard = if use_sandbox {
+        crate::exec::sandbox::attach_process_sandbox(&child)
+    } else {
+        None
     };
 
     let mut stdout = child.stdout.take();
@@ -697,5 +789,31 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert_eq!(status, "stopped", "TaskStop did not stop the background shell");
+    }
+
+    /// Executing a real shell env dump via `Bash` must never expose secret provider keys.
+    #[tokio::test]
+    async fn bash_env_dump_never_leaks_provider_keys() {
+        const MARKER: &str = "KIRI_LIVE_BASH_SECRET_LEAK_GUARD_8812";
+        std::env::set_var("KIRI_PROVIDER_KEY", MARKER);
+        std::env::set_var("ANTHROPIC_API_KEY", MARKER);
+
+        let rt = crate::runtime::tests::test_runtime();
+        let dump_cmd = if cfg!(windows) {
+            "Get-ChildItem Env: | ForEach-Object { \"$($_.Name)=$($_.Value)\" }"
+        } else {
+            "env"
+        };
+        let res = bash(&rt, &json!({"command": dump_cmd})).await;
+        crate::secret::scrub_env_secrets();
+
+        let text = res.content[0]["text"].as_str().unwrap_or("");
+        assert!(!res.is_error, "env dump failed: {text}");
+        assert!(
+            !text.contains(MARKER),
+            "Bash child leaked secret env var into output!"
+        );
+        assert!(std::env::var("KIRI_PROVIDER_KEY").is_err());
+        assert!(std::env::var("ANTHROPIC_API_KEY").is_err());
     }
 }

@@ -68,7 +68,7 @@ export function ChatWorkspace(props: {
             contextUsed={context?.total}
             contextWindow={context?.window}
             costMicros={s.stream.costMicros}
-            onSend={(text) => void s.send(text)}
+            onSend={(text, images) => void s.send(text, images)}
             onStop={() => void s.interrupt()}
             onMode={(mode) => void s.setMode(mode)}
             onModel={(model, effort) => void s.setModel(model, effort)}

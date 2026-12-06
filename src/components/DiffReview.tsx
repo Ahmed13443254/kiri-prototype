@@ -6,7 +6,7 @@
 // a re-rendered view of the diff.
 
 import { useEffect, useRef, useState } from "react";
-import { api, type CheckpointRow } from "../lib/engine";
+import { api, type CheckpointRow, type GitDiffScopeResult } from "../lib/engine";
 import { Badge, Button, EmptyState, Mono } from "./primitives";
 import { DiffView } from "./DiffView";
 import { useFocusTrap } from "../lib/focus";
@@ -55,8 +55,11 @@ function RestoreDialog(props: { pending: PendingRestore; onCancel: () => void; o
 export function DiffReview() {
   const { t, tf } = useI18n();
   const project = useStore((s) => s.activeProject);
+  const activeWorktree = useStore((s) => s.activeWorktree);
   const session = useStore((s) => s.activeSession);
   const [rows, setRows] = useState<CheckpointRow[]>([]);
+  const [scopeTab, setScopeTab] = useState<"checkpoints" | "working" | "committed" | "branch">("checkpoints");
+  const [gitDiff, setGitDiff] = useState<GitDiffScopeResult>();
   const [error, setError] = useState<string>();
   const [report, setReport] = useState<string>();
   const [busy, setBusy] = useState<number | null>(null);
@@ -120,6 +123,28 @@ export function DiffReview() {
     }
   }
 
+  useEffect(() => {
+    let alive = true;
+    async function loadScope() {
+      if (!project || scopeTab === "checkpoints") {
+        setGitDiff(undefined);
+        return;
+      }
+      try {
+        const res = await api.gitDiffScope(project.id, scopeTab, activeWorktree);
+        if (!alive) return;
+        setGitDiff(res);
+      } catch (e) {
+        if (!alive) return;
+        setError(String(e));
+      }
+    }
+    void loadScope();
+    return () => {
+      alive = false;
+    };
+  }, [project?.id, scopeTab, activeWorktree]);
+
   const turns = [...new Set(rows.map((r) => r.turnId ?? 0))].sort((a, b) => b - a);
 
   return (
@@ -132,12 +157,68 @@ export function DiffReview() {
             <Mono>SHA-256</Mono>
             {t(")، فالملف المتطابق لا يُنسخ مرتين.")}
           </p>
+          <div className="k-tabs" role="tablist" style={{ marginTop: 10 }}>
+            {(
+              [
+                ["checkpoints", t("نقاط الاسترجاع")],
+                ["working", t("تغييرات العمل")],
+                ["committed", t("آخر التزام")],
+                ["branch", t("تغييرات الفرع")],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={scopeTab === id}
+                className={`k-tab ${scopeTab === id ? "is-active" : ""}`}
+                onClick={() => setScopeTab(id)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </header>
 
         {error ? <div className="k-notice k-notice--error" role="alert">{error}</div> : null}
         {report ? <div className="k-notice k-notice--info" role="status">{report}</div> : null}
 
-        {!session ? (
+        {scopeTab !== "checkpoints" ? (
+          !project ? (
+            <EmptyState
+              title={t("لا جلسة مفتوحة")}
+              body={t("اختر جلسة من الشاشة الأولى، ثم عُد هنا لمراجعة ما عدّله المحرك على القرص.")}
+            />
+          ) : !gitDiff ? (
+            <p className="k-note">{t("جارٍ التحميل…")}</p>
+          ) : !gitDiff.isGitRepo ? (
+            <EmptyState title={t("المجلد ليس مستودع Git.")} body={t("لا تغييرات في هذا النطاق.")} />
+          ) : gitDiff.files.length === 0 && !gitDiff.diff.trim() ? (
+            <EmptyState title={t("لا تعديلات بعد")} body={t("لا تغييرات في هذا النطاق.")} />
+          ) : (
+            <div className="k-turns">
+              <section className="k-turngroup">
+                <header className="k-turngroup__head">
+                  <Badge variant="info">{tf("{n} ملف", { n: gitDiff.files.length })}</Badge>
+                </header>
+                <ul className="k-filelist" role="list">
+                  {gitDiff.files.map((f) => (
+                    <li key={f.path}>
+                      <Mono>{f.path}</Mono>
+                      <Badge variant="success">+{f.additions}</Badge>
+                      <Badge variant="neutral">-{f.deletions}</Badge>
+                    </li>
+                  ))}
+                </ul>
+                {gitDiff.diff.trim() ? (
+                  <pre className="k-code k-mono" dir="ltr" style={{ maxHeight: 420, overflow: "auto", padding: 12 }}>
+                    {gitDiff.diff}
+                  </pre>
+                ) : null}
+              </section>
+            </div>
+          )
+        ) : !session ? (
           <EmptyState
             title={t("لا جلسة مفتوحة")}
             body={t("اختر جلسة من الشاشة الأولى، ثم عُد هنا لمراجعة ما عدّله المحرك على القرص.")}

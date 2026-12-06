@@ -157,10 +157,15 @@ pub struct Runtime {
     pub effort_override: Mutex<Option<String>>,
 
     pub is_subagent: bool,
+    pub subagent_depth: u32,
     pub parent_tool_use_id: Option<String>,
     pub agent_id: Option<String>,
     /// The AgentDef body for this subagent, appended to its system prompt.
     pub agent_prompt: Mutex<Option<String>>,
+    pub budget_warned: Arc<AtomicBool>,
+    pub budget_extra_micros: Arc<AtomicI64>,
+    pub event_seq: Arc<std::sync::atomic::AtomicU64>,
+    pub touched_files: Mutex<Vec<PathBuf>>,
 }
 
 impl Runtime {
@@ -176,7 +181,7 @@ impl Runtime {
         let rules = settings.rules();
         let cwd = cfg.cwd.clone();
         let session_id = cfg.session_id.clone();
-        let mut api = Client::new_with_kind(cfg.provider_kind, &cfg.base_url, &cfg.api_key);
+        let mut api = Client::new_with_kind(cfg.provider_kind, &cfg.base_url, cfg.api_key.clone());
         api.set_events(tx.clone());
         Arc::new(Self {
             cfg,
@@ -222,9 +227,14 @@ impl Runtime {
             model_override: Mutex::new(None),
             effort_override: Mutex::new(None),
             is_subagent: false,
+            subagent_depth: 0,
             parent_tool_use_id: None,
             agent_id: None,
             agent_prompt: Mutex::new(None),
+            budget_warned: Arc::new(AtomicBool::new(false)),
+            budget_extra_micros: Arc::new(AtomicI64::new(0)),
+            event_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            touched_files: Mutex::new(Vec::new()),
         })
     }
 
@@ -288,13 +298,22 @@ impl Runtime {
             model_override: Mutex::new(None),
             effort_override: Mutex::new(None),
             is_subagent: true,
+            subagent_depth: self.subagent_depth.saturating_add(1),
             parent_tool_use_id: Some(parent_tool_use_id),
             agent_id: Some(agent_id),
             agent_prompt: Mutex::new(None),
+            budget_warned: self.budget_warned.clone(),
+            budget_extra_micros: self.budget_extra_micros.clone(),
+            event_seq: self.event_seq.clone(),
+            touched_files: Mutex::new(Vec::new()),
         })
     }
 
-    pub fn emit(&self, v: Value) {
+    pub fn emit(&self, mut v: Value) {
+        let seq = self.event_seq.fetch_add(1, Ordering::SeqCst);
+        if let Some(obj) = v.as_object_mut() {
+            obj.entry("seq_id".to_string()).or_insert_with(|| json!(seq));
+        }
         let _ = self.tx.send(v);
     }
 
@@ -329,7 +348,7 @@ impl Runtime {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| {
-                Client::new_with_kind(self.cfg.provider_kind, &self.cfg.base_url, &self.cfg.api_key)
+                Client::new_with_kind(self.cfg.provider_kind, &self.cfg.base_url, self.cfg.api_key.clone())
             })
     }
 
@@ -406,6 +425,25 @@ impl Runtime {
         false
     }
 
+    pub fn record_touched_file(&self, path: PathBuf) {
+        if let Ok(mut g) = self.touched_files.lock() {
+            if !g.iter().any(|p| p == &path) {
+                g.push(path);
+                if g.len() > 200 {
+                    let drop_n = g.len() - 200;
+                    g.drain(0..drop_n);
+                }
+            }
+        }
+    }
+
+    pub fn touched_files(&self) -> Vec<PathBuf> {
+        self.touched_files
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
     pub fn register_pending(&self, id: &str) -> oneshot::Receiver<Value> {
         let (tx, rx) = oneshot::channel();
         if let Ok(mut m) = self.pending.lock() {
@@ -437,9 +475,29 @@ impl Runtime {
         if let Ok(mut g) = self.usage.lock() {
             g.add(u);
         }
-        if let Some(c) = api::cost_micros(model, u) {
+        let custom = crate::guardrails::lookup_custom_pricing(&self.settings(), model)
+            .map(|p| crate::guardrails::compute_custom_cost_micros(p, u));
+        if let Some(c) = custom.or_else(|| api::cost_micros(model, u)) {
             self.cost_micros.fetch_add(c, Ordering::SeqCst);
         }
+    }
+
+    pub fn guardrails(&self) -> crate::guardrails::GuardrailsConfig {
+        crate::guardrails::GuardrailsConfig::from_settings(&self.settings())
+    }
+
+    pub fn route_model(&self, role: crate::guardrails::ModelRole) -> String {
+        let base = self.effective_model();
+        let has_override = self
+            .model_override
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .is_some();
+        if has_override && role == crate::guardrails::ModelRole::Main {
+            return base;
+        }
+        crate::guardrails::ModelRouting::from_settings(&self.settings()).resolve(role, &base)
     }
 
     pub fn usage_snapshot(&self) -> Tokens {
@@ -495,6 +553,8 @@ impl Runtime {
             return Ok(());
         };
         if let Some(obj) = entry.as_object_mut() {
+            let seq = self.event_seq.fetch_add(1, Ordering::SeqCst);
+            obj.entry("seq_id".to_string()).or_insert_with(|| json!(seq));
             let uuid = obj
                 .get("uuid")
                 .and_then(Value::as_str)
@@ -765,18 +825,20 @@ impl Runtime {
             h.push(json!({"role": "user", "content": [{"type": "text", "text": prompt}]}));
         }
 
-        let system = crate::agent::build_system(self);
+        let system = crate::agent::build_system_blocks(self);
         let allow = self
             .allowed_tools_override
             .lock()
             .ok()
             .and_then(|g| g.clone());
         let mut steps = 0u32;
-        let max_steps = self.cfg.max_turns.unwrap_or(48);
+        let guardrails = self.guardrails();
+        let max_steps = self.cfg.max_turns.unwrap_or(guardrails.max_steps_per_turn.max(1));
+        let mut doom = crate::guardrails::DoomLoopTracker::new(guardrails.doom_loop_threshold);
 
         loop {
             steps += 1;
-            if steps > max_steps {
+            if max_steps > 0 && steps > max_steps {
                 return Ok(format!(
                     "Subagent {agent_type} stopped after {max_steps} steps without a final report."
                 ));
@@ -784,29 +846,15 @@ impl Runtime {
             if self.is_cancelled() {
                 return Ok("Subagent interrupted.".to_string());
             }
-            // One budget covers the whole session (features.csv: "Budget
-            // shared across subagents"): a subagent stops when the shared
-            // spend reaches the cap, and the stop is recorded as a denial.
-            if let Some(cap) = self.cfg.max_budget_micros {
-                if self.total_cost_micros() >= cap {
-                    self.record_denial(
-                        "Agent",
-                        "",
-                        &json!({"subagent_type": agent_type, "description": description}),
-                        "max_budget_usd reached",
-                        "budget",
-                    );
-                    return Err(anyhow::anyhow!("max_budget_usd reached"));
-                }
-            }
+            crate::agent::check_budget_guardrail(self, "Agent", &json!({"subagent_type": agent_type, "description": description})).await?;
 
             let mut request = json!({
-                "model": self.effective_model(),
+                "model": self.route_model(crate::guardrails::ModelRole::Subagent),
                 "max_tokens": 16000,
                 "system": system,
                 "messages": self.history.lock().unwrap().clone(),
             });
-            let mut tool_defs = crate::agent::build_tools(self);
+            let mut tool_defs = crate::agent::build_tools_cached(self);
             if let Some(allow) = &allow {
                 tool_defs.retain(|t| {
                     t.get("name")
@@ -900,7 +948,15 @@ impl Runtime {
                 // through the shared queue, then PostToolUse. Attribution
                 // (agent_id) is attached by `run_one`.
                 let v = crate::agent::run_one(self.clone(), call.clone()).await;
+                let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                let txt = crate::agent::tool_result_text(&v);
+                let doom_hit = doom.record_outcome(&name, &input, is_err, &txt);
                 results.push(v);
+                if let Some(cnt) = doom_hit {
+                    return Ok(format!(
+                        "Subagent {agent_type} halted by doom-loop guardrail: `{name}` failed {cnt} times identically."
+                    ));
+                }
             }
 
             self.history
@@ -952,7 +1008,7 @@ pub(crate) mod tests {
             disallowed_tools: None,
             session_id: "test-session".into(),
             one_shot_prompt: None,
-            api_key: String::new(),
+            api_key: crate::secret::SecretString::default(),
             base_url: String::new(),
             provider_kind: crate::api::ProviderKind::Anthropic,
         }

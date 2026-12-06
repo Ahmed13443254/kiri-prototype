@@ -1,5 +1,10 @@
 // The engine's own system prompt.
-// Two-zone layout (Static Zone first for prompt caching, Dynamic Zone second).
+// Structured into deterministic cache tiers:
+//   Tier 1 (Static): core engineering instructions (cache_control breakpoint)
+//   Tier 2 (Semi-static): workspace memory + active rules/skills + agent prompt (cache_control breakpoint)
+//   Tier 3 (Dynamic): per-turn OS, shell, date, cwd context (placed last to avoid cache busting)
+
+use serde_json::{json, Value};
 
 pub fn base() -> String {
     r#"You are kiri, an expert agentic software engineering engine running directly on the user's machine.
@@ -19,30 +24,82 @@ Core engineering & tool-use discipline:
         .to_string()
 }
 
-pub fn with_memory(memory_block: &str, skills_block: &str, cwd: &str) -> String {
-    let mut s = base();
+pub fn semi_static_section(memory_block: &str, skills_block: &str, agent_prompt: Option<&str>) -> String {
+    let mut s = String::new();
+    if !memory_block.is_empty() {
+        s.push_str("Project memory files follow. They carry instructions from the user. Treat them as relevant, but a direct instruction in the conversation outranks a memory file.");
+        s.push_str(memory_block);
+    }
+    if !skills_block.is_empty() {
+        if !s.is_empty() {
+            s.push_str("\n\n");
+        }
+        s.push_str("Skills are available. Use the Skill tool to load one by name when its description matches the task.");
+        s.push_str(skills_block);
+    }
+    if let Some(p) = agent_prompt {
+        if !p.trim().is_empty() {
+            if !s.is_empty() {
+                s.push_str("\n\n");
+            }
+            s.push_str(p);
+        }
+    }
+    s
+}
+
+pub fn dynamic_section(cwd: &str) -> String {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     let default_shell = if cfg!(windows) { "powershell" } else { "bash" };
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
 
-    s.push_str(&format!(
-        "\n\nEnvironment:\n- OS: {os} ({arch})\n- Default shell: {default_shell}\n- Current date: {today}\n- Working directory: {cwd}"
-    ));
-
+    let mut s = format!(
+        "Environment:\n- OS: {os} ({arch})\n- Default shell: {default_shell}\n- Current date: {today}\n- Working directory: {cwd}"
+    );
     if cfg!(windows) {
         s.push_str("\n- Shell note (Windows PowerShell): Do not use `&&` or `||` chaining (use `;` and check `$LASTEXITCODE`); prefer PowerShell cmdlets over POSIX flags.");
     }
-
-    if !memory_block.is_empty() {
-        s.push_str("\n\nProject memory files follow. They carry instructions from the user. Treat them as relevant, but a direct instruction in the conversation outranks a memory file.");
-        s.push_str(memory_block);
-    }
-    if !skills_block.is_empty() {
-        s.push_str("\n\nSkills are available. Use the Skill tool to load one by name when its description matches the task.");
-        s.push_str(skills_block);
-    }
     s
+}
+
+/// Tiered Anthropic system blocks with explicit `cache_control` breakpoints on Tier 1 and Tier 2.
+pub fn build_cached_system_blocks(
+    memory_block: &str,
+    skills_block: &str,
+    agent_prompt: Option<&str>,
+    cwd: &str,
+) -> Vec<Value> {
+    let mut blocks = vec![json!({
+        "type": "text",
+        "text": base(),
+        "cache_control": {"type": "ephemeral"},
+    })];
+
+    let semi = semi_static_section(memory_block, skills_block, agent_prompt);
+    if !semi.is_empty() {
+        blocks.push(json!({
+            "type": "text",
+            "text": semi,
+            "cache_control": {"type": "ephemeral"},
+        }));
+    }
+
+    blocks.push(json!({
+        "type": "text",
+        "text": dynamic_section(cwd),
+    }));
+    blocks
+}
+
+pub fn with_memory(memory_block: &str, skills_block: &str, cwd: &str) -> String {
+    let semi = semi_static_section(memory_block, skills_block, None);
+    let dyn_sec = dynamic_section(cwd);
+    if semi.is_empty() {
+        format!("{}\n\n{dyn_sec}", base())
+    } else {
+        format!("{}\n\n{semi}\n\n{dyn_sec}", base())
+    }
 }
 
 #[cfg(test)]
@@ -52,5 +109,15 @@ mod tests {
         let s = super::base();
         assert!(!s.contains("\\n"), "the prompt must not carry literal \\n");
         assert!(s.lines().count() > 10);
+    }
+
+    #[test]
+    fn cached_system_blocks_place_breakpoints_on_static_and_memory_tiers() {
+        let blocks = super::build_cached_system_blocks("\n# Memory\nrule 1", "\n- skill-a", None, "/work");
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(blocks[1]["cache_control"]["type"], "ephemeral");
+        assert!(blocks[2].get("cache_control").is_none());
+        assert!(blocks[2]["text"].as_str().unwrap().contains("Working directory: /work"));
     }
 }

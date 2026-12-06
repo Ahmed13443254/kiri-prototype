@@ -486,6 +486,82 @@ pub fn clip_lines(s: &str, max_lines: usize) -> String {
     out.join("\n")
 }
 
+pub fn spill_dir_for_session(session_id: &str) -> PathBuf {
+    std::env::temp_dir()
+        .join("kiri-spill")
+        .join(sanitize_segment(session_id))
+}
+
+/// Spill large tool outputs to `<temp>/kiri-spill/<session_id>/<tool_call_id>.txt`
+/// whenever `raw.len() > cap_bytes`, returning the first 60 lines + last 40 lines,
+/// line/byte summary, and the spill path so `Read` can inspect specific ranges.
+pub fn spill_output(
+    session_id: &str,
+    tool_call_id: &str,
+    raw: &str,
+    cap_bytes: usize,
+) -> String {
+    if cap_bytes == 0 || raw.len() <= cap_bytes {
+        return raw.to_string();
+    }
+    let dir = spill_dir_for_session(session_id);
+    let _ = std::fs::create_dir_all(&dir);
+    let spill_path = dir.join(format!("{}.txt", sanitize_segment(tool_call_id)));
+    let written = std::fs::write(&spill_path, raw).is_ok();
+
+    let lines: Vec<&str> = raw.lines().collect();
+    let total_lines = lines.len();
+    let total_bytes = raw.len();
+
+    let preview = if total_lines <= 100 {
+        let half = (cap_bytes / 2).max(256);
+        let head: String = raw.chars().take(half).collect();
+        let tail: String = raw
+            .chars()
+            .rev()
+            .take(half)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        format!("{head}\n\n... [output spilled] ...\n\n{tail}")
+    } else {
+        let head = lines[..60].join("\n");
+        let tail = lines[total_lines - 40..].join("\n");
+        let omitted = total_lines - 100;
+        format!("{head}\n\n... [{omitted} middle lines omitted] ...\n\n{tail}")
+    };
+
+    if written {
+        format!(
+            "{preview}\n\n[Output truncated: {total_lines} lines, {total_bytes} bytes exceeded {cap_bytes} byte cap. Full output written to: {} — use `Read` with offset/limit to inspect specific line ranges.]",
+            spill_path.display()
+        )
+    } else {
+        format!(
+            "{preview}\n\n[Output truncated: {total_lines} lines, {total_bytes} bytes exceeded {cap_bytes} byte cap.]"
+        )
+    }
+}
+
+fn sanitize_segment(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "default".to_string()
+    } else {
+        cleaned
+    }
+}
+
 pub fn which(cmd: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&paths) {
@@ -520,11 +596,15 @@ pub fn which(cmd: &str) -> Option<PathBuf> {
 /// at connect time still gets through, so rebinding remains an open risk — see
 /// the plan's Tier 3 sandbox item. Catching it here would mean a resolver call
 /// in a preflight that the actual connection does not share.
-pub fn url_preflight(url: &str) -> Result<()> {
+pub fn parse_url_host_port(url: &str) -> Result<(String, u16)> {
     let lower = url.to_lowercase();
-    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+    let default_port = if lower.starts_with("https://") {
+        443
+    } else if lower.starts_with("http://") {
+        80
+    } else {
         bail!("unsupported_url_scheme");
-    }
+    };
     let after = lower.split("://").nth(1).unwrap_or("");
     // Strip userinfo (`user:pass@host`) before reading the host.
     let authority = after
@@ -537,25 +617,88 @@ pub fn url_preflight(url: &str) -> Result<()> {
 
     // IPv6 literals are bracketed and contain colons, so they must be split
     // before the port.
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("").to_string()
+    let (host, port_str) = if let Some(rest) = authority.strip_prefix('[') {
+        let mut parts = rest.splitn(2, ']');
+        let h = parts.next().unwrap_or("").to_string();
+        let p = parts.next().and_then(|s| s.strip_prefix(':'));
+        (h, p)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h.to_string(), Some(p))
     } else {
-        authority.split(':').next().unwrap_or("").to_string()
+        (authority.to_string(), None)
     };
     if host.is_empty() {
         bail!("blocked_url_host: empty");
     }
+    let port = match port_str {
+        Some(ps) if !ps.is_empty() => ps.parse::<u16>().unwrap_or(default_port),
+        _ => default_port,
+    };
+    Ok((host, port))
+}
 
-    if host == "localhost" || host.ends_with(".localhost") || host == "metadata.google.internal" {
+pub fn url_preflight(url: &str) -> Result<()> {
+    url_preflight_opts(url, false)
+}
+
+pub fn url_preflight_opts(url: &str, allow_localhost: bool) -> Result<()> {
+    let (host, _) = parse_url_host_port(url)?;
+
+    if host == "metadata.google.internal" {
+        bail!("blocked_url_host: {host}");
+    }
+    if !allow_localhost && (host == "localhost" || host.ends_with(".localhost")) {
         bail!("blocked_url_host: {host}");
     }
 
     if let Some(ip) = parse_ip_literal(&host) {
-        if ip_is_internal(&ip) {
+        if !(allow_localhost && ip.is_loopback()) && ip_is_internal(&ip) {
             bail!("blocked_url_host: {host}");
         }
     }
     Ok(())
+}
+
+/// Resolve the target hostname via DNS prior to connecting and reject if ANY
+/// returned address belongs to loopback, RFC1918 private, link-local / cloud
+/// metadata, CGNAT, or IPv6 ULA/reserved space. Returns the verified socket
+/// addresses so the HTTP client can pin them without DNS rebinding.
+pub async fn validate_url_resolved(url: &str) -> Result<(String, Vec<std::net::SocketAddr>)> {
+    validate_url_resolved_opts(url, false).await
+}
+
+/// Variant of `validate_url_resolved` for user-configured local MCP servers where
+/// explicit loopback endpoints (`localhost` / `127.0.0.1` / `::1`) may be permitted
+/// while cloud metadata IPs (`169.254.169.254`) and other internal ranges stay blocked.
+pub async fn validate_url_resolved_opts(
+    url: &str,
+    allow_localhost: bool,
+) -> Result<(String, Vec<std::net::SocketAddr>)> {
+    url_preflight_opts(url, allow_localhost)?;
+    let (host, port) = parse_url_host_port(url)?;
+    if let Some(ip) = parse_ip_literal(&host) {
+        if !(allow_localhost && ip.is_loopback()) && ip_is_internal(&ip) {
+            bail!("blocked_url_host: {host}");
+        }
+        return Ok((host, vec![std::net::SocketAddr::new(ip, port)]));
+    }
+    let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|e| anyhow::anyhow!("dns_lookup_failed: {host}: {e}"))?
+        .collect();
+    if resolved.is_empty() {
+        bail!("blocked_url_host: dns_empty: {host}");
+    }
+    for addr in &resolved {
+        let ip = addr.ip();
+        if allow_localhost && ip.is_loopback() {
+            continue;
+        }
+        if ip_is_internal(&ip) {
+            bail!("blocked_url_host: resolved_internal_ip: {host} -> {ip}");
+        }
+    }
+    Ok((host, resolved))
 }
 
 /// Parse the host as an IP literal, including the decimal/octal/hex forms some
@@ -741,19 +884,35 @@ mod tests {
         }
     }
 
-    /// Documented limitation, pinned so nobody assumes it is handled.
-    ///
-    /// A public name that resolves to a private address (`127.0.0.1.nip.io`,
-    /// or an attacker's rebinding domain) passes this preflight. Catching it
-    /// needs the *resolved* address at connect time, which means sharing a
-    /// resolver with the HTTP client — the job of a real egress proxy or OS
-    /// sandbox, not of a string preflight. If this test starts failing because
-    /// the check became resolver-aware, delete it and celebrate.
+    #[tokio::test]
+    async fn validate_url_resolved_blocks_localhost_dns_names() {
+        let res = validate_url_resolved("http://localhost/").await;
+        assert!(res.is_err(), "localhost must be rejected");
+    }
+
     #[test]
-    fn url_preflight_does_not_resolve_dns() {
-        assert!(
-            url_preflight("http://127.0.0.1.nip.io/").is_ok(),
-            "if this now fails, the preflight became DNS-aware and this test is obsolete"
-        );
+    fn spill_output_writes_file_and_returns_head_and_tail() {
+        let sid = format!("test-spill-{}", uuid::Uuid::new_v4());
+        let big: String = (1..=250)
+            .map(|i| format!("line-{i:04}: {}", "x".repeat(450)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(big.len() > 100 * 1024);
+
+        let out = spill_output(&sid, "call-1", &big, 12 * 1024);
+        assert!(out.contains("line-0001:"));
+        assert!(out.contains("line-0060:"));
+        assert!(!out.contains("line-0120:"));
+        assert!(out.contains("line-0211:"));
+        assert!(out.contains("line-0250:"));
+        assert!(out.contains("250 lines"));
+
+        let spill_path = std::env::temp_dir()
+            .join("kiri-spill")
+            .join(&sid)
+            .join("call-1.txt");
+        assert!(spill_path.exists());
+        assert_eq!(std::fs::read_to_string(&spill_path).unwrap().len(), big.len());
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("kiri-spill").join(&sid));
     }
 }

@@ -43,7 +43,7 @@ impl ProviderKind {
 pub struct Client {
     pub(crate) http: reqwest::Client,
     pub(crate) base: String,
-    pub(crate) api_key: String,
+    pub(crate) api_key: crate::secret::SecretString,
     kind: ProviderKind,
     pub(crate) cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Optional wire sink for retry / error notices (the GUI's retry counter).
@@ -89,11 +89,15 @@ impl Usage {
 }
 
 impl Client {
-    pub fn new(base: &str, api_key: &str) -> Self {
+    pub fn new(base: &str, api_key: impl Into<crate::secret::SecretString>) -> Self {
         Self::new_with_kind(ProviderKind::Anthropic, base, api_key)
     }
 
-    pub fn new_with_kind(kind: ProviderKind, base: &str, api_key: &str) -> Self {
+    pub fn new_with_kind(
+        kind: ProviderKind,
+        base: &str,
+        api_key: impl Into<crate::secret::SecretString>,
+    ) -> Self {
         Self {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(600))
@@ -101,7 +105,7 @@ impl Client {
                 .build()
                 .expect("http client"),
             base: base.trim_end_matches('/').to_string(),
-            api_key: api_key.to_string(),
+            api_key: api_key.into(),
             kind,
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             events: None,
@@ -252,12 +256,12 @@ impl Client {
         req: &Value,
         on_event: &mut (dyn FnMut(Delta) -> Result<()> + Send),
     ) -> std::result::Result<Completed, E> {
-        let body = req.clone();
+        let body = resolve_image_blocks_anthropic(req);
 
         let resp = self
             .http
             .post(format!("{}/v1/messages", self.base))
-            .header("x-api-key", &self.api_key)
+            .header("x-api-key", self.api_key.expose())
             .header("anthropic-version", ANTHROPIC_VERSION)
             .header("content-type", "application/json")
             .json(&body)
@@ -537,4 +541,127 @@ pub fn cost_micros(model: &str, usage: &Usage) -> Option<i64> {
         + usage.cache_creation_input_tokens as f64 * p.input_micros_per_token * 1.25;
     let output = usage.output_tokens as f64 * p.output_micros_per_token;
     Some((input + output).round() as i64)
+}
+
+pub(crate) fn blobs_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("KIRI_BLOBS_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(trimmed);
+        }
+    }
+    crate::session_state::home().join("blobs")
+}
+
+pub(crate) fn resolve_image_blob_bytes(sha256: &str) -> Option<Vec<u8>> {
+    if sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let path = blobs_dir().join(sha256);
+    std::fs::read(path).ok()
+}
+
+/// Replace lightweight `{type: "image_blob", sha256, mime_type}` references in a
+/// request payload with native Anthropic base64 `image` blocks before sending.
+pub(crate) fn resolve_image_blocks_anthropic(req: &Value) -> Value {
+    use base64::Engine as _;
+    let mut out = req.clone();
+    let Some(msgs) = out.get_mut("messages").and_then(Value::as_array_mut) else {
+        return out;
+    };
+    for msg in msgs.iter_mut() {
+        let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for block in blocks.iter_mut() {
+            if block.get("type").and_then(Value::as_str) == Some("image_blob") {
+                let sha = block.get("sha256").and_then(Value::as_str).unwrap_or("");
+                let mime = block
+                    .get("mime_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("image/png");
+                if let Some(bytes) = resolve_image_blob_bytes(sha) {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    *block = json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": mime,
+                            "data": b64,
+                        }
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::Digest;
+
+    #[test]
+    fn image_blob_resolves_for_anthropic_and_openai() {
+        let dir = std::env::temp_dir().join(format!(
+            "kiri-blob-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os("KIRI_BLOBS_DIR");
+        std::env::set_var("KIRI_BLOBS_DIR", &dir);
+
+        let raw = b"\x89PNG\r\n\x1a\nfake_png_bytes";
+        let sha = hex::encode(sha2::Sha256::digest(raw));
+        let blob_path = dir.join(&sha);
+        std::fs::write(&blob_path, raw).unwrap();
+
+        let req = json!({
+            "model": "claude-opus-5-5",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_blob", "sha256": sha, "mime_type": "image/png"}
+                ]
+            }]
+        });
+
+        let anth = resolve_image_blocks_anthropic(&req);
+        assert_eq!(anth["messages"][0]["content"][1]["type"], "image");
+        assert_eq!(
+            anth["messages"][0]["content"][1]["source"]["media_type"],
+            "image/png"
+        );
+        assert!(anth["messages"][0]["content"][1]["source"]["data"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+
+        let oai = crate::api_openai::to_openai_request(&req);
+        assert_eq!(oai["messages"][0]["content"][1]["type"], "image_url");
+        assert!(oai["messages"][0]["content"][1]["image_url"]["url"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("data:image/png;base64,")));
+
+        if let Some(v) = prev {
+            std::env::set_var("KIRI_BLOBS_DIR", v);
+        } else {
+            std::env::remove_var("KIRI_BLOBS_DIR");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_image_blob_bytes_rejects_traversal_and_uppercase_hex() {
+        assert!(resolve_image_blob_bytes("../../etc/passwd").is_none());
+        assert!(resolve_image_blob_bytes(&"A".repeat(64)).is_none());
+        assert!(resolve_image_blob_bytes(&"a".repeat(63)).is_none());
+        assert!(resolve_image_blob_bytes(&"g".repeat(64)).is_none());
+    }
 }

@@ -27,6 +27,8 @@ tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 thiserror = "2"
 base64 = "0.23.1"
+ignore = "0.4"
+portable-pty = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", default-features = false, features = ["windows-native"] }

@@ -61,7 +61,7 @@ impl Db {
             "pragma journal_mode = wal;
              pragma foreign_keys = on;
              pragma synchronous = normal;
-             pragma busy_timeout = 5000;",
+             pragma busy_timeout = 10000;",
         )?;
 
         migrate::apply(&conn)?;

@@ -4,6 +4,8 @@ pub mod commands;
 pub mod db;
 pub mod engine;
 pub mod host;
+pub mod indexer;
+pub mod pty;
 pub mod vault;
 
 
@@ -80,12 +82,30 @@ pub fn run() {
             commands::restore_checkpoint_file,
             commands::restore_checkpoint,
             commands::save_extension,
+            commands::rename_session,
+            commands::store_image_blob,
+            commands::git_diff_scope,
+            commands::list_cron_jobs,
+            commands::create_cron_job,
+            commands::toggle_cron_job,
+            commands::delete_cron_job,
+            commands::get_v2_config,
+            commands::save_v2_config,
+            commands::search_workspace_symbols,
+            commands::pty_spawn,
+            commands::pty_write,
+            commands::pty_resize,
+            commands::pty_kill,
+            commands::list_worktrees,
+            commands::create_worktree,
+            commands::remove_worktree,
         ])
         .build(tauri::generate_context!())
         .expect("error while building kiri")
         .run(|app, event| {
             if matches!(event, RunEvent::ExitRequested { .. }) {
                 let host = app.state::<Arc<Host>>().inner().clone();
+                host.pty.kill_all();
                 tauri::async_runtime::block_on(async move {
                     let children: Vec<_> = host.children.lock().await.values().cloned().collect();
                     for child in children {

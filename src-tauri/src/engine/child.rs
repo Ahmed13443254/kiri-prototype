@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -26,9 +26,17 @@ pub struct EngineChild {
     child: Mutex<Child>,
     stdin: Mutex<Option<ChildStdin>>,
     alive: Arc<AtomicBool>,
+    last_activity: Arc<AtomicU64>,
     /// Control requests awaiting a `control_response`, keyed by request_id.
     pending: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Value>>>>,
     pub events: broadcast::Sender<EngineEvent>,
+}
+
+fn unix_secs_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl EngineChild {
@@ -107,6 +115,7 @@ impl EngineChild {
             Arc::new(Mutex::new(HashMap::new()));
 
         let alive = Arc::new(AtomicBool::new(true));
+        let last_activity = Arc::new(AtomicU64::new(unix_secs_now()));
 
         // stdout -> events. One reader; the reducer in the renderer is fed
         // from this exact order. A `control_response` is routed to its waiter
@@ -117,6 +126,7 @@ impl EngineChild {
             let sid = sid.clone();
             let pending = pending.clone();
             let alive_flag = alive.clone();
+            let activity_flag = last_activity.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
@@ -124,6 +134,7 @@ impl EngineChild {
                     if line.is_empty() {
                         continue;
                     }
+                    activity_flag.store(unix_secs_now(), Ordering::Relaxed);
                     match serde_json::from_str::<Value>(&line) {
                         Ok(v) => {
                             if v.get("type").and_then(Value::as_str) == Some("control_response") {
@@ -194,13 +205,23 @@ impl EngineChild {
             child: Mutex::new(child),
             stdin: Mutex::new(Some(stdin)),
             alive,
+            last_activity,
             pending,
             events: tx,
         }))
     }
 
+    pub fn idle_secs(&self) -> u64 {
+        unix_secs_now().saturating_sub(self.last_activity.load(Ordering::Relaxed))
+    }
+
+    pub fn touch(&self) {
+        self.last_activity.store(unix_secs_now(), Ordering::Relaxed);
+    }
+
     /// Write one NDJSON object. A closed pipe is reported, never swallowed.
     pub async fn send(&self, value: &Value) -> Result<()> {
+        self.touch();
         let mut slot = self.stdin.lock().await;
         let stdin = slot.as_mut().context("engine stdin is closed")?;
         let mut line = serde_json::to_string(value)?;
@@ -214,11 +235,16 @@ impl EngineChild {
     }
 
     pub async fn send_user_prompt(&self, text: &str) -> Result<()> {
+        self.send_user_blocks(vec![serde_json::json!({"type": "text", "text": text})])
+            .await
+    }
+
+    pub async fn send_user_blocks(&self, blocks: Vec<Value>) -> Result<()> {
         self.send(&serde_json::json!({
             "type": "user",
             "message": {
                 "role": "user",
-                "content": [{"type": "text", "text": text}]
+                "content": blocks
             }
         }))
         .await

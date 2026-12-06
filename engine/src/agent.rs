@@ -32,11 +32,14 @@ pub async fn run(cfg: SessionConfig) -> Result<()> {
 
     let mut cfg = cfg;
     let settings = Settings::load(&cfg);
-    // Consume the settings surface for the model endpoint too: env keeps
-    // precedence (the host injects the vault key as ANTHROPIC_API_KEY), then
-    // the settings file, then the built-in default. The key is never logged.
-    cfg.api_key = settings.api_key();
+    // Read provider API keys into a zeroizing SecretString and immediately scrub
+    // all secret env vars from this process before spawning any hooks/MCP/children.
+    let loaded_key = settings.api_key();
+    if !loaded_key.is_empty() {
+        cfg.api_key = loaded_key;
+    }
     cfg.base_url = settings.base_url();
+    crate::secret::scrub_env_secrets();
     let hook_defs = if cfg.no_hooks {
         Vec::new()
     } else {
@@ -385,7 +388,9 @@ pub async fn turn(rt: &Arc<Runtime>, user: &Value) -> Result<()> {
     rt.history.lock().unwrap().push(json!({"role": "user", "content": blocks}));
 
     let mut turn_index: u32 = 0;
-    let max_turns = rt.cfg.max_turns.unwrap_or(0);
+    let guardrails = rt.guardrails();
+    let max_turns = rt.cfg.max_turns.unwrap_or(guardrails.max_steps_per_turn);
+    let mut doom = crate::guardrails::DoomLoopTracker::new(guardrails.doom_loop_threshold);
     rt.turns.fetch_add(1, Ordering::SeqCst);
 
     loop {
@@ -396,18 +401,7 @@ pub async fn turn(rt: &Arc<Runtime>, user: &Value) -> Result<()> {
         if rt.is_cancelled() {
             return Err(anyhow!("interrupted"));
         }
-        if let Some(cap) = rt.cfg.max_budget_micros {
-            if rt.total_cost_micros() >= cap {
-                rt.record_denial(
-                    "",
-                    "",
-                    &json!({}),
-                    "max_budget_usd reached",
-                    "budget",
-                );
-                return Err(anyhow!("max_budget_usd reached"));
-            }
-        }
+        check_budget_guardrail(rt, "", &json!({})).await?;
 
         let msg = match one_model_step(rt).await? {
             Some(m) => m,
@@ -427,9 +421,40 @@ pub async fn turn(rt: &Arc<Runtime>, user: &Value) -> Result<()> {
             return Ok(());
         }
 
+        let has_bash = tool_uses
+            .iter()
+            .any(|c| c.get("name").and_then(Value::as_str) == Some("Bash"));
+        let pre_shadow = if has_bash {
+            crate::workspaces::shadow_snapshot(&rt.cwd())
+        } else {
+            None
+        };
+
         // Run the tool calls. Read-only ones may run concurrently; the whole
         // result set goes back as ONE user message (the API requires it).
         let results = run_tool_calls(rt, &tool_uses).await;
+
+        if let Some(pre_tree) = pre_shadow {
+            if let Some(post_tree) = crate::workspaces::shadow_snapshot(&rt.cwd()) {
+                use base64::Engine as _;
+                for (path, pre_bytes) in
+                    crate::workspaces::shadow_diff_entries(&rt.cwd(), &pre_tree, &post_tree)
+                {
+                    let body_b64 = pre_bytes
+                        .as_deref()
+                        .map(|b| base64::engine::general_purpose::STANDARD.encode(b));
+                    let entry = json!({
+                        "type": "file_checkpoint",
+                        "path": path.to_string_lossy(),
+                        "existed_pre": pre_bytes.is_some(),
+                        "body_base64": body_b64,
+                        "source": "shadow_git",
+                    });
+                    let _ = rt.record(entry.clone());
+                    rt.emit(entry);
+                }
+            }
+        }
 
         rt.record(json!({
             "type": "user",
@@ -448,6 +473,27 @@ pub async fn turn(rt: &Arc<Runtime>, user: &Value) -> Result<()> {
             "role": "user",
             "content": results,
         }));
+
+        for (call, res) in tool_uses.iter().zip(results.iter()) {
+            let tname = call.get("name").and_then(Value::as_str).unwrap_or("");
+            let tinput = call.get("input").cloned().unwrap_or_else(|| json!({}));
+            let is_err = res.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+            let txt = tool_result_text(res);
+            if let Some(cnt) = doom.record_outcome(tname, &tinput, is_err, &txt) {
+                let notice = format!(
+                    "Doom-loop guardrail halted turn: `{tname}` failed {cnt} consecutive times with identical inputs/error. Inspect files or ask the user before retrying."
+                );
+                rt.system(
+                    "informational",
+                    json!({"level": "warning", "message": notice}),
+                );
+                rt.history.lock().unwrap().push(json!({
+                    "role": "user",
+                    "content": [{"type": "text", "text": format!("<guardrail_halt reason=\"doom_loop\">\n{notice}\n</guardrail_halt>")}]
+                }));
+                return Err(anyhow!("doom_loop_detected: {tname} failed {cnt} times identically"));
+            }
+        }
     }
 }
 
@@ -468,11 +514,16 @@ async fn one_model_step(rt: &Arc<Runtime>) -> Result<Option<Value>> {
         rt.system("informational", json!({"message": "context compacted"}));
     }
 
-    let system = build_system(rt);
-    let tools = build_tools(rt);
+    let system = build_system_blocks(rt);
+    let tools = build_tools_cached(rt);
+    let model = if rt.mode() == Mode::Plan {
+        rt.route_model(crate::guardrails::ModelRole::Plan)
+    } else {
+        rt.route_model(crate::guardrails::ModelRole::Main)
+    };
 
     let mut request = json!({
-        "model": effective_model(rt),
+        "model": model,
         "max_tokens": 32000,
         "system": system,
         "messages": rt.history.lock().unwrap().clone(),
@@ -482,6 +533,7 @@ async fn one_model_step(rt: &Arc<Runtime>) -> Result<Option<Value>> {
     }
     let effort = rt.effective_effort();
     request["output_config"] = json!({"effort": effort});
+    enforce_cache_breakpoint_limit(&mut request);
 
     let tx = rt.tx.clone();
     let partial = rt.cfg.partial_messages;
@@ -595,12 +647,102 @@ async fn one_model_step(rt: &Arc<Runtime>) -> Result<Option<Value>> {
     })))
 }
 
+pub(crate) fn tool_result_text(res: &Value) -> String {
+    res.get("content")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) async fn check_budget_guardrail(
+    rt: &Arc<Runtime>,
+    tool_name: &str,
+    ctx: &Value,
+) -> Result<()> {
+    let g = rt.guardrails();
+    let session_cost = rt.total_cost_micros();
+    let prior_daily = rt.setting_u64("priorDailyCostMicros").unwrap_or(0) as i64;
+    let daily_cost = prior_daily.saturating_add(session_cost);
+    let extra = rt.budget_extra_micros.load(Ordering::SeqCst);
+
+    if let Some(cli_cap) = rt.cfg.max_budget_micros {
+        if g.session_budget_usd.is_none() && session_cost >= cli_cap {
+            rt.record_denial(tool_name, "", ctx, "max_budget_usd reached", "budget");
+            return Err(anyhow!("max_budget_usd reached"));
+        }
+    }
+
+    let session_over = g
+        .session_budget_usd
+        .map(|usd| ((usd * 1_000_000.0).round() as i64).saturating_add(extra))
+        .filter(|cap| session_cost >= *cap);
+    let daily_over = g
+        .daily_budget_usd
+        .map(|usd| ((usd * 1_000_000.0).round() as i64).saturating_add(extra))
+        .filter(|cap| daily_cost >= *cap);
+
+    let Some(hit_cap) = session_over.or(daily_over) else {
+        return Ok(());
+    };
+    let kind_label = if session_over.is_some() {
+        "session_budget_usd"
+    } else {
+        "daily_budget_usd"
+    };
+
+    match g.budget_action {
+        crate::guardrails::BudgetAction::Warn => {
+            if !rt.budget_warned.swap(true, Ordering::SeqCst) {
+                rt.system(
+                    "informational",
+                    json!({
+                        "level": "warning",
+                        "message": format!(
+                            "Budget threshold `{kind_label}` reached (current session spend: ${:.4}). Continuing in warn mode.",
+                            session_cost as f64 / 1_000_000.0
+                        ),
+                    }),
+                );
+            }
+            Ok(())
+        }
+        crate::guardrails::BudgetAction::PauseForApproval => {
+            let verdict = permissions::Verdict {
+                decision: Decision::Ask,
+                reason: format!("{kind_label}_reached"),
+                rule: None,
+            };
+            let call = json!({
+                "name": "Budget",
+                "input": {
+                    "kind": kind_label,
+                    "session_cost_usd": session_cost as f64 / 1_000_000.0,
+                    "daily_cost_usd": daily_cost as f64 / 1_000_000.0,
+                    "limit_usd": hit_cap as f64 / 1_000_000.0,
+                }
+            });
+            let answer = ask_permission(rt, &call, &verdict, false).await;
+            if answer.get("behavior").and_then(Value::as_str) == Some("allow") {
+                rt.budget_extra_micros
+                    .fetch_add(hit_cap.max(1_000_000), Ordering::SeqCst);
+                Ok(())
+            } else {
+                rt.record_denial(tool_name, "", ctx, "budget_limit_reached", "budget");
+                Err(anyhow!("max_budget_usd reached"))
+            }
+        }
+    }
+}
+
 pub fn build_system(rt: &Arc<Runtime>) -> String {
     let mem = memory::render(&rt.memory);
     let sk = skills::listing(&rt.skills(), max_skill_desc(rt));
     let mut s = crate::prompt::with_memory(&mem, &sk, &rt.cwd().to_string_lossy());
-    // A subagent defined in .kiri/agents/<name>.md carries its own instructions;
-    // they are the agent's system prompt, not a suggestion.
     if let Some(def_prompt) = rt.agent_prompt.lock().ok().and_then(|g| g.clone()) {
         if !def_prompt.trim().is_empty() {
             s.push_str("\n\n");
@@ -608,6 +750,103 @@ pub fn build_system(rt: &Arc<Runtime>) -> String {
         }
     }
     s
+}
+
+/// Deterministic tiered system blocks with Anthropic `cache_control` breakpoints
+/// on Tier 1 (static prompt) and Tier 2 (memory + skills + agent prompt).
+pub fn build_system_blocks(rt: &Arc<Runtime>) -> Value {
+    let mem = memory::render(&rt.memory);
+    let sk = skills::listing(&rt.skills(), max_skill_desc(rt));
+    let def_prompt = rt.agent_prompt.lock().ok().and_then(|g| g.clone());
+    let mut blocks = crate::prompt::build_cached_system_blocks(
+        &mem,
+        &sk,
+        def_prompt.as_deref(),
+        &rt.cwd().to_string_lossy(),
+    );
+    let mdc_block = crate::rules_mdc::render_for_prompt(&rt.cwd(), &rt.touched_files());
+    if !mdc_block.is_empty() {
+        blocks.push(json!({
+            "type": "text",
+            "text": mdc_block,
+        }));
+    }
+    Value::Array(blocks)
+}
+
+pub fn count_cache_breakpoints(req: &Value) -> usize {
+    let mut n = 0usize;
+    if let Some(arr) = req.get("system").and_then(Value::as_array) {
+        n += arr.iter().filter(|b| b.get("cache_control").is_some()).count();
+    }
+    if let Some(arr) = req.get("tools").and_then(Value::as_array) {
+        n += arr.iter().filter(|t| t.get("cache_control").is_some()).count();
+    }
+    if let Some(msgs) = req.get("messages").and_then(Value::as_array) {
+        for m in msgs {
+            if let Some(blocks) = m.get("content").and_then(Value::as_array) {
+                n += blocks.iter().filter(|b| b.get("cache_control").is_some()).count();
+            }
+        }
+    }
+    n
+}
+
+/// Anthropic enforces a hard cap of 4 `cache_control` breakpoints per request.
+/// Strip excess breakpoints from messages/tools first if a request ever exceeds 4.
+pub fn enforce_cache_breakpoint_limit(req: &mut Value) {
+    let mut seen = 0usize;
+    if let Some(arr) = req.get_mut("system").and_then(Value::as_array_mut) {
+        for b in arr.iter_mut() {
+            if b.get("cache_control").is_some() {
+                seen += 1;
+                if seen > 4 {
+                    if let Some(obj) = b.as_object_mut() {
+                        obj.remove("cache_control");
+                    }
+                }
+            }
+        }
+    }
+    if let Some(arr) = req.get_mut("tools").and_then(Value::as_array_mut) {
+        for t in arr.iter_mut() {
+            if t.get("cache_control").is_some() {
+                seen += 1;
+                if seen > 4 {
+                    if let Some(obj) = t.as_object_mut() {
+                        obj.remove("cache_control");
+                    }
+                }
+            }
+        }
+    }
+    if let Some(msgs) = req.get_mut("messages").and_then(Value::as_array_mut) {
+        for m in msgs.iter_mut() {
+            if let Some(blocks) = m.get_mut("content").and_then(Value::as_array_mut) {
+                for b in blocks.iter_mut() {
+                    if b.get("cache_control").is_some() {
+                        seen += 1;
+                        if seen > 4 {
+                            if let Some(obj) = b.as_object_mut() {
+                                obj.remove("cache_control");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn build_tools_cached(rt: &Arc<Runtime>) -> Vec<Value> {
+    let mut out = build_tools(rt);
+    if let Some(last) = out.last_mut().and_then(Value::as_object_mut) {
+        last.insert(
+            "cache_control".to_string(),
+            json!({"type": "ephemeral"}),
+        );
+    }
+    out
 }
 
 fn max_skill_desc(rt: &Arc<Runtime>) -> usize {
@@ -651,6 +890,9 @@ pub fn build_tools(rt: &Arc<Runtime>) -> Vec<Value> {
             .and_then(Value::as_str)
             .unwrap_or("tool")
             .to_string();
+        if !crate::mcp::tool_policy(rt, sname, &tname).enabled {
+            return;
+        }
         let full = format!("mcp__{sname}__{tname}");
         if !seen.insert(full.clone()) {
             return;
@@ -867,7 +1109,7 @@ async fn judge_prompt_hooks(
         .unwrap_or_else(|| "Should this tool call be allowed?".to_string());
 
     let request = json!({
-        "model": rt.effective_model(),
+        "model": rt.route_model(crate::guardrails::ModelRole::Fast),
         "max_tokens": 16,
         "system": "You are a permission judge for kiri. Answer with exactly one of: allow, deny, ask.",
         "messages": [{
@@ -957,7 +1199,10 @@ pub(crate) async fn run_one(rt: Arc<Runtime>, call: Value) -> Value {
 
     let risk = tools::risk(&name);
     let in_ws = read_target_in_workspace(&rt, &name, risk, &input);
-    let verdict = permissions::evaluate(
+    let is_legacy_custom =
+        name.starts_with("custom__") && crate::custom_tools::is_legacy_tool(&rt.cwd(), &name);
+
+    let mut verdict = permissions::evaluate(
         rt.mode(),
         risk,
         &name,
@@ -967,6 +1212,51 @@ pub(crate) async fn run_one(rt: Arc<Runtime>, call: Value) -> Value {
         in_ws,
     );
 
+    if is_legacy_custom && !matches!(verdict.decision, Decision::Deny) {
+        verdict = permissions::Verdict {
+            decision: Decision::Ask,
+            reason: "legacy_custom_tool_requires_approval".into(),
+            rule: None,
+        };
+    } else if let Some((srv, mtool)) = crate::mcp::split_name(&name) {
+        let pol = crate::mcp::tool_policy(&rt, &srv, &mtool);
+        if !pol.enabled {
+            verdict = permissions::Verdict {
+                decision: Decision::Deny,
+                reason: "mcp_tool_disabled_by_policy".into(),
+                rule: None,
+            };
+        } else if pol.always_allow
+            && !matches!(verdict.decision, Decision::Deny)
+            && verdict.reason != "ask_rule"
+        {
+            verdict = permissions::Verdict {
+                decision: Decision::Allow,
+                reason: "mcp:policy_always_allow".into(),
+                rule: None,
+            };
+        }
+    } else if name == "Bash" && !matches!(verdict.decision, Decision::Deny) && verdict.decision != Decision::Allow {
+        let sandbox_cfg = {
+            let s = rt.settings();
+            crate::exec::sandbox::SandboxConfig::from_settings(&s, &rt.cwd())
+        };
+        let cmd_str = input.get("command").and_then(Value::as_str).unwrap_or("");
+        let sandbox_ok = sandbox_cfg.enabled
+            && sandbox_cfg.auto_allow_sandboxed
+            && !sandbox_cfg.is_excluded(cmd_str)
+            && crate::exec::sandbox::check_denied_paths(cmd_str, &sandbox_cfg.denied_paths).is_none()
+            && crate::exec::sandbox::detect_backend().has_full_fs_isolation();
+        let asked_by_rule = verdict.reason == "ask_rule";
+        if sandbox_ok && !asked_by_rule {
+            verdict = permissions::Verdict {
+                decision: Decision::Allow,
+                reason: "sandbox:auto_allow".into(),
+                rule: None,
+            };
+        }
+    }
+
     match verdict.decision {
         Decision::Allow => {}
         Decision::Deny => {
@@ -974,13 +1264,15 @@ pub(crate) async fn run_one(rt: Arc<Runtime>, call: Value) -> Value {
             return merge(base, denied(&verdict.reason));
         }
         _ => {
-            let answer = ask_permission(&rt, &call, &verdict).await;
+            let answer = ask_permission(&rt, &call, &verdict, !is_legacy_custom).await;
             match answer.get("behavior").and_then(Value::as_str) {
                 Some("allow") => {
                     if let Some(updated) = answer.get("updated_input") {
                         input = updated.clone();
                     }
-                    if answer.get("destination").is_some() || answer.get("rule").is_some() {
+                    if !is_legacy_custom
+                        && (answer.get("destination").is_some() || answer.get("rule").is_some())
+                    {
                         let dest = answer
                             .get("destination")
                             .and_then(Value::as_str)
@@ -1039,6 +1331,20 @@ pub(crate) async fn run_one(rt: Arc<Runtime>, call: Value) -> Value {
         }
     }
 
+    let touched_path = if matches!(
+        name.as_str(),
+        "Read" | "Edit" | "MultiEdit" | "Write" | "NotebookRead" | "NotebookEdit"
+    ) {
+        input
+            .get("file_path")
+            .or_else(|| input.get("notebook_path"))
+            .and_then(Value::as_str)
+            .and_then(|raw| tools::resolve_path(&rt.cwd(), raw).ok())
+            .inspect(|p| rt.record_touched_file(p.clone()))
+    } else {
+        None
+    };
+
     let started = std::time::Instant::now();
     let result = exec::execute(&rt, &name, &input).await;
     let duration_ms = started.elapsed().as_millis() as u64;
@@ -1061,6 +1367,33 @@ pub(crate) async fn run_one(rt: Arc<Runtime>, call: Value) -> Value {
     let mut content = result.content;
     if let Some(replacement) = post.mutate {
         content = vec![json!({"type": "text", "text": replacement})];
+    }
+
+    if !result.is_error
+        && matches!(name.as_str(), "Write" | "Edit" | "MultiEdit" | "NotebookEdit")
+    {
+        if let Some(ref tp) = touched_path {
+            if let Some(report) = crate::diagnostics::run_after_edit(&rt, tp).await {
+                rt.emit(crate::diagnostics::to_event_json(&rt.session_id(), tp, &report));
+                if let Some(summary) = crate::diagnostics::format_for_tool_result(&report) {
+                    content.push(json!({"type": "text", "text": summary}));
+                }
+            }
+        }
+    }
+
+    let spill_cap = rt.guardrails().spill_cap_bytes;
+    if spill_cap > 0 {
+        for block in &mut content {
+            if block.get("type").and_then(Value::as_str) == Some("text") {
+                if let Some(txt) = block.get("text").and_then(Value::as_str) {
+                    if txt.len() > spill_cap {
+                        let spilled = tools::spill_output(&rt.session_id(), &id, txt, spill_cap);
+                        block["text"] = Value::String(spilled);
+                    }
+                }
+            }
+        }
     }
 
     let mut out = base;
@@ -1106,14 +1439,22 @@ fn read_target_in_workspace(rt: &Arc<Runtime>, name: &str, risk: permissions::Ri
         return true; // defaults to the cwd itself
     };
     match tools::resolve_path(&cwd, raw) {
-        Ok(p) => tools::in_workspace(&cwd, &rt.cfg.add_dirs, &p),
+        Ok(p) => {
+            tools::in_workspace(&cwd, &rt.cfg.add_dirs, &p)
+                || tools::in_workspace(&tools::spill_dir_for_session(&rt.session_id()), &[], &p)
+        }
         Err(_) => false,
     }
 }
 
 /// Ask the GUI for one decision. The engine blocks here; the GUI is the only
 /// writer of the answer. A deny, an error, or a closed pipe all resolve to deny.
-async fn ask_permission(rt: &Arc<Runtime>, call: &Value, verdict: &permissions::Verdict) -> Value {
+async fn ask_permission(
+    rt: &Arc<Runtime>,
+    call: &Value,
+    verdict: &permissions::Verdict,
+    allow_suggestions: bool,
+) -> Value {
     let request_id = format!("perm-{}", uuid::Uuid::new_v4().simple());
     let tool = call
         .get("name")
@@ -1121,6 +1462,11 @@ async fn ask_permission(rt: &Arc<Runtime>, call: &Value, verdict: &permissions::
         .unwrap_or("tool");
     let input = call.get("input").cloned().unwrap_or_else(|| json!({}));
 
+    let suggestions = if allow_suggestions {
+        permissions::suggestions(tool, &input)
+    } else {
+        Vec::new()
+    };
     let payload = json!({
         "type": "control_request",
         "request_id": request_id,
@@ -1129,7 +1475,7 @@ async fn ask_permission(rt: &Arc<Runtime>, call: &Value, verdict: &permissions::
             "tool_name": tool,
             "input": input,
             "reason": verdict.reason,
-            "suggestions": permissions::suggestions(tool, &input),
+            "suggestions": suggestions,
             "blocked_path": Value::Null,
             "agent_id": rt.agent_id,
             "permission_mode": rt.mode().as_str(),
@@ -1383,10 +1729,18 @@ async fn reinitialize(rt: &Arc<Runtime>) -> Value {
     rt.set_skills(skills::load_all(&rt.cfg, &fresh));
     rt.set_rules(fresh.rules());
 
+    let key = {
+        let k = fresh.api_key();
+        if k.is_empty() {
+            rt.cfg.api_key.clone()
+        } else {
+            k
+        }
+    };
     let mut api = crate::api::Client::new_with_kind(
         fresh.provider_kind(),
         &fresh.base_url(),
-        &fresh.api_key(),
+        key,
     );
     api.set_events(rt.tx.clone());
     rt.set_api(api);
@@ -1599,6 +1953,20 @@ pub async fn ask_user_question(rt: &Arc<Runtime>, input: &Value) -> ToolResult {
 /// allowlist ceiling, and its model is the default. Explicit tool input wins
 /// over the definition, but never widens the definition's allowlist.
 pub async fn spawn_agent(rt: &Arc<Runtime>, input: &Value) -> ToolResult {
+    let max_depth = rt.guardrails().max_subagent_depth;
+    if max_depth > 0 && rt.subagent_depth >= max_depth {
+        rt.record_denial(
+            "Agent",
+            "",
+            input,
+            &format!("max_subagent_depth ({max_depth}) reached"),
+            "guardrail",
+        );
+        return ToolResult::err(format!(
+            "Agent: max_subagent_depth ({max_depth}) reached; complete the work in this agent instead of spawning another subagent."
+        ));
+    }
+
     let prompt = input
         .get("prompt")
         .and_then(Value::as_str)
@@ -1650,7 +2018,7 @@ pub async fn spawn_agent(rt: &Arc<Runtime>, input: &Value) -> ToolResult {
         .and_then(Value::as_str)
         .map(str::to_string)
         .or_else(|| def.as_ref().and_then(|d| d.model.clone()))
-        .unwrap_or_else(|| rt.effective_model());
+        .unwrap_or_else(|| rt.route_model(crate::guardrails::ModelRole::Subagent));
     let input_tools: Option<Vec<String>> = input.get("tools").and_then(Value::as_array).map(|a| {
         a.iter()
             .filter_map(Value::as_str)
@@ -2130,7 +2498,18 @@ mod tests {
         let captured = reqs.lock().unwrap();
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0]["model"], "def-model");
-        let system = captured[0]["system"].as_str().unwrap_or("");
+        let system = captured[0]["system"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| {
+                captured[0]["system"].as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(|b| b.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+            })
+            .unwrap_or_default();
         assert!(system.contains("You are the tester agent"), "def prompt missing");
         let tools = captured[0]["tools"].as_array().unwrap();
         assert!(!tools.is_empty());
@@ -2147,5 +2526,94 @@ mod tests {
         assert!(bad.is_error, "unknown subagent_type must error");
         server.join().unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn subagent_depth_limit_rejects_deep_nesting() {
+        let rt = crate::runtime::tests::test_runtime();
+        let child1 = rt.child(std::env::temp_dir(), "a1".into(), "tu1".into(), "m".into());
+        let child2 = child1.child(std::env::temp_dir(), "a2".into(), "tu2".into(), "m".into());
+        assert_eq!(child2.subagent_depth, 2);
+
+        let out = spawn_agent(
+            &child2,
+            &json!({"prompt": "nested", "description": "too deep", "subagent_type": "general-purpose"}),
+        )
+        .await;
+        assert!(out.is_error);
+        let msg = out.content[0]["text"].as_str().unwrap_or("");
+        assert!(msg.contains("max_subagent_depth"), "unexpected msg: {msg}");
+    }
+
+    #[test]
+    fn cache_breakpoints_present_on_system_and_tools() {
+        let rt = crate::runtime::tests::test_runtime();
+        let sys = build_system_blocks(&rt);
+        let arr = sys.as_array().unwrap();
+        assert_eq!(arr[0]["cache_control"]["type"], "ephemeral");
+        assert!(arr.last().unwrap().get("cache_control").is_none());
+
+        let tools = build_tools_cached(&rt);
+        assert!(!tools.is_empty());
+        assert_eq!(tools.last().unwrap()["cache_control"]["type"], "ephemeral");
+
+        let mut req = json!({
+            "system": sys,
+            "tools": tools,
+            "messages": []
+        });
+        assert!(count_cache_breakpoints(&req) <= 4);
+        enforce_cache_breakpoint_limit(&mut req);
+        assert!(count_cache_breakpoints(&req) <= 4);
+    }
+
+    #[test]
+    fn read_target_in_workspace_allows_own_spill_dir_only() {
+        let mut cfg = crate::runtime::tests::test_config();
+        cfg.cwd = std::env::temp_dir().join(format!("kiri-ws-{}", uuid::Uuid::new_v4()));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let rt = Runtime::new(cfg, Settings::default(), tx, Vec::new(), Vec::new(), Vec::new(), Mode::Default);
+
+        let own_spill = tools::spill_dir_for_session(&rt.session_id()).join("call-1.txt");
+        let other_spill = tools::spill_dir_for_session("other-session").join("call-1.txt");
+        assert!(read_target_in_workspace(
+            &rt,
+            "Read",
+            permissions::Risk::Read,
+            &json!({"file_path": own_spill.to_string_lossy()}),
+        ));
+        assert!(!read_target_in_workspace(
+            &rt,
+            "Read",
+            permissions::Risk::Read,
+            &json!({"file_path": other_spill.to_string_lossy()}),
+        ));
+    }
+
+    #[tokio::test]
+    async fn doom_loop_halts_turn_with_recovery_prompt() {
+        let (base, _reqs, server) = mock_model(vec![
+            tool_use_sse("Read", &json!({"file_path": "definitely_missing_kiri_file_xyz.txt"})),
+            tool_use_sse("Read", &json!({"file_path": "definitely_missing_kiri_file_xyz.txt"})),
+            tool_use_sse("Read", &json!({"file_path": "definitely_missing_kiri_file_xyz.txt"})),
+        ]);
+        let mut cfg = crate::runtime::tests::test_config();
+        cfg.base_url = base;
+        cfg.api_key = "test-key".into();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let rt = Runtime::new(cfg, Settings::default(), tx, Vec::new(), Vec::new(), Vec::new(), Mode::Default);
+
+        let user = json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "read it"}]}});
+        let err = turn(&rt, &user).await.unwrap_err().to_string();
+        assert!(err.contains("doom_loop_detected"), "got: {err}");
+
+        let hist = rt.history.lock().unwrap();
+        assert!(hist.iter().any(|m| {
+            m["content"][0]["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("<guardrail_halt reason=\"doom_loop\">"))
+        }));
+        drop(hist);
+        server.join().unwrap();
     }
 }

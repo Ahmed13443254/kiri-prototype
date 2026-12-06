@@ -23,11 +23,39 @@ pub fn insert_message(
     content: &str,
     created_at: &str,
 ) -> Result<bool> {
+    insert_message_with_seq(
+        conn,
+        id,
+        session_id,
+        turn_id,
+        parent_uuid,
+        role,
+        message_id,
+        is_sidechain,
+        content,
+        created_at,
+        None,
+    )
+}
+
+pub fn insert_message_with_seq(
+    conn: &Connection,
+    id: &str,
+    session_id: &str,
+    turn_id: Option<i64>,
+    parent_uuid: Option<&str>,
+    role: &str,
+    message_id: Option<&str>,
+    is_sidechain: bool,
+    content: &str,
+    created_at: &str,
+    seq_id: Option<i64>,
+) -> Result<bool> {
     let n = conn.execute(
         "insert into messages
            (id, session_id, turn_id, parent_uuid, role, message_id,
-            is_sidechain, content, created_at)
-         values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            is_sidechain, content, created_at, seq_id)
+         values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          on conflict (id) do nothing",
         params![
             id,
@@ -39,6 +67,7 @@ pub fn insert_message(
             if is_sidechain { 1 } else { 0 },
             content,
             created_at,
+            seq_id,
         ],
     )?;
     Ok(n > 0)

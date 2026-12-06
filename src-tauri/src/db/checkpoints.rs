@@ -103,6 +103,44 @@ pub fn body_for(conn: &Connection, sha: &str) -> Result<Option<String>> {
         .flatten())
 }
 
+/// On-disk content-addressed blob directory shared with the engine (`~/.kiri/blobs/<sha256>`).
+pub fn blobs_dir() -> std::path::PathBuf {
+    crate::db::kiri_home().join("blobs")
+}
+
+/// Store a binary image or asset once by SHA-256 in SQLite `file_blobs` AND on disk
+/// under `~/.kiri/blobs/<sha256>` so the engine can read it without opening SQLite.
+pub fn put_image_blob(conn: &Connection, bytes: &[u8]) -> Result<String> {
+    put_image_blob_in(conn, bytes, &blobs_dir())
+}
+
+pub fn is_valid_sha256(sha: &str) -> bool {
+    sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn put_image_blob_in(
+    conn: &Connection,
+    bytes: &[u8],
+    dir: &std::path::Path,
+) -> Result<String> {
+    let sha = sha256_bytes(bytes);
+    if !is_valid_sha256(&sha) {
+        anyhow::bail!("computed sha256 failed validation");
+    }
+    conn.execute(
+        "insert into file_blobs (sha, size, binary, body)
+         values (?1, ?2, 1, null)
+         on conflict (sha) do nothing",
+        params![sha, bytes.len() as i64],
+    )?;
+    std::fs::create_dir_all(dir)?;
+    let disk_path = dir.join(&sha);
+    if !disk_path.exists() {
+        std::fs::write(&disk_path, bytes)?;
+    }
+    Ok(sha)
+}
+
 /// Drop blobs no checkpoint references and that are older than `age_days`.
 pub fn gc_blobs(conn: &Connection, age_days: i64, max_rows: i64) -> Result<usize> {
     let n = conn.execute(
@@ -158,4 +196,42 @@ pub fn for_turn(
         ))
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{Db, Scope};
+
+    #[test]
+    fn image_blob_deduplicates_in_sqlite_and_disk() {
+        let dir = std::env::temp_dir().join(format!("kiri-img-blob-{}", uuid::Uuid::new_v4()));
+        let blobs = dir.join("blobs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("index.sqlite3")).unwrap();
+
+        let bytes = b"\x89PNG\r\n\x1a\npayload_v2";
+        let (sha1, sha2) = db
+            .write(&Scope::root(), |tx| {
+                let s1 = put_image_blob_in(tx, bytes, &blobs)?;
+                let s2 = put_image_blob_in(tx, bytes, &blobs)?;
+                Ok((s1, s2))
+            })
+            .unwrap();
+        assert_eq!(sha1, sha2);
+        assert!(blobs.join(&sha1).exists());
+
+        let count: i64 = db
+            .read(&Scope::root(), |c| {
+                Ok(c.query_row(
+                    "select count(*) from file_blobs where sha = ?1",
+                    [&sha1],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

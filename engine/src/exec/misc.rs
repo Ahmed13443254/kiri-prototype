@@ -2,7 +2,7 @@
 // tool search, and worktree/plan-mode controls.
 
 use crate::runtime::Runtime;
-use crate::tools::{clip_lines, url_preflight, ToolResult, MAX_SEARCH_RESULTS};
+use crate::tools::{clip_lines, validate_url_resolved, ToolResult, MAX_SEARCH_RESULTS};
 use serde_json::{json, Value};
 use crate::exec::arg_str;
 use std::sync::Arc;
@@ -104,35 +104,64 @@ pub async fn web_fetch(_rt: &Arc<Runtime>, input: &Value) -> ToolResult {
         return ToolResult::err("WebFetch: url is required");
     };
     let prompt = arg_str(input, "prompt").unwrap_or_default();
-    if let Err(e) = url_preflight(&url) {
-        return ToolResult::err(format!("WebFetch: {e}"));
+    match web_fetch_with_validator(&url, false).await {
+        Ok((final_url, md)) => ToolResult::text(format!(
+            "WebFetch {final_url}\nrequest: {prompt}\n\n{}\n\n[{} chars total]",
+            clip_lines(&md, 400),
+            md.len()
+        )),
+        Err(e) => ToolResult::err(format!("WebFetch: {e}")),
     }
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .user_agent("kiri-engine/0.1")
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => return ToolResult::err(format!("WebFetch: {e}")),
-    };
-    let resp = match client.get(&url).send().await {
-        Ok(r) => r,
-        Err(e) => return ToolResult::err(format!("WebFetch: {e}")),
-    };
-    if !resp.status().is_success() {
-        return ToolResult::err(format!("WebFetch: HTTP {}", resp.status()));
+}
+
+async fn web_fetch_with_validator(
+    initial_url: &str,
+    #[allow(unused_variables)] allow_initial_loopback_for_test: bool,
+) -> Result<(String, String), String> {
+    let mut current = reqwest::Url::parse(initial_url).map_err(|e| format!("bad url: {e}"))?;
+    const MAX_REDIRECTS: usize = 5;
+
+    for hop in 0..=MAX_REDIRECTS {
+        let mut builder = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("kiri-engine/0.1");
+
+        if !(hop == 0 && allow_initial_loopback_for_test) {
+            let (host, addrs) = validate_url_resolved(current.as_str())
+                .await
+                .map_err(|e| e.to_string())?;
+            builder = builder.resolve_to_addrs(&host, &addrs);
+        } else {
+            builder = builder.no_proxy();
+        }
+
+        let client = builder.build().map_err(|e| e.to_string())?;
+        let resp = client
+            .get(current.clone())
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if resp.status().is_redirection() {
+            if hop == MAX_REDIRECTS {
+                return Err("too many redirects".into());
+            }
+            let Some(loc) = resp.headers().get(reqwest::header::LOCATION) else {
+                return Err(format!("HTTP {} without Location", resp.status()));
+            };
+            let loc_str = loc.to_str().map_err(|_| "invalid Location header")?;
+            current = current.join(loc_str).map_err(|e| format!("bad redirect: {e}"))?;
+            continue;
+        }
+
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
+        let body = resp.text().await.map_err(|e| e.to_string())?;
+        return Ok((current.to_string(), strip_html(&body)));
     }
-    let body = match resp.text().await {
-        Ok(t) => t,
-        Err(e) => return ToolResult::err(format!("WebFetch: {e}")),
-    };
-    let md = strip_html(&body);
-    ToolResult::text(format!(
-        "WebFetch {url}\nrequest: {prompt}\n\n{}\n\n[{} chars total]",
-        clip_lines(&md, 400),
-        md.len()
-    ))
+    Err("too many redirects".into())
 }
 
 pub async fn web_search(rt: &Arc<Runtime>, input: &Value) -> ToolResult {
@@ -479,5 +508,48 @@ pub async fn dispatch(rt: &Arc<Runtime>, name: &str, input: &Value) -> ToolResul
         "Read" | "Write" | "Edit" | "MultiEdit" | "Glob" => crate::exec::readtools::run(rt, name, input).await,
         "Grep" | "Bash" | "BashOutput" | "TaskStop" => crate::exec::shell::run(rt, name, input).await,
         other => run(rt, other, input).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_redirect_server(location: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        format!("http://{addr}/start")
+    }
+
+    #[tokio::test]
+    async fn webfetch_rejects_redirect_to_loopback() {
+        let start = spawn_redirect_server("http://127.0.0.1:9/secret").await;
+        let err = web_fetch_with_validator(&start, true).await.unwrap_err();
+        assert!(
+            err.contains("blocked_url_host"),
+            "expected blocked_url_host error, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn webfetch_rejects_redirect_to_metadata_ip() {
+        let start = spawn_redirect_server("http://169.254.169.254/latest/meta-data/").await;
+        let err = web_fetch_with_validator(&start, true).await.unwrap_err();
+        assert!(
+            err.contains("blocked_url_host"),
+            "expected blocked_url_host error, got: {err}"
+        );
     }
 }

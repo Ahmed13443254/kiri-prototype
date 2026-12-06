@@ -3,7 +3,7 @@ import { Badge, Button, IconButton, Mono } from "./primitives";
 import { ModelSelect } from "./ModelSelect";
 import { useI18n } from "../lib/useI18n";
 import { useStore } from "../lib/store";
-import { api } from "../lib/engine";
+import { api, type ImageAttachment, type WorkspaceIndexResult } from "../lib/engine";
 import { useToast } from "../lib/toast";
 
 interface SlashItem {
@@ -21,7 +21,7 @@ export function PromptComposer(props: {
   contextUsed?: number;
   contextWindow?: number;
   costMicros: number;
-  onSend: (text: string) => void;
+  onSend: (text: string, images?: ImageAttachment[]) => void;
   onStop: () => void;
   onMode: (mode: string) => void;
   onModel: (model: string, effort: string) => void;
@@ -33,12 +33,15 @@ export function PromptComposer(props: {
 
   const [text, setText] = useState("");
   const [attachments, setAttachments] = useState<string[]>([]);
-  const [pastedImages, setPastedImages] = useState<{ name: string; dataUrl: string }[]>([]);
-  const [queued, setQueued] = useState<string[]>([]);
+  const [pastedImages, setPastedImages] = useState<
+    { name: string; dataUrl: string; sha256?: string; mimeType?: string }[]
+  >([]);
+  const [queued, setQueued] = useState<{ text: string; images?: ImageAttachment[] }[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const [error, setError] = useState("");
   const [modelChangedMidTurn, setModelChangedMidTurn] = useState(false);
   const [menuIdx, setMenuIdx] = useState(0);
+  const [wsIndex, setWsIndex] = useState<WorkspaceIndexResult | null>(null);
   const ta = useRef<HTMLTextAreaElement>(null);
   const inFlight = useRef(false);
 
@@ -56,7 +59,7 @@ export function PromptComposer(props: {
       if (queued.length > 0) {
         const [next, ...rest] = queued;
         setQueued(rest);
-        props.onSend(next);
+        props.onSend(next.text, next.images);
       }
     }
   }, [props.busy, queued, props]);
@@ -107,6 +110,28 @@ export function PromptComposer(props: {
     return list.filter((it) => it.cmd.slice(1).toLowerCase().includes(slashQuery));
   }, [slashQuery, s, props, t, pushToast]);
 
+  useEffect(() => {
+    if (atQuery === null || !s.activeProject) {
+      setWsIndex(null);
+      return;
+    }
+    let alive = true;
+    const timer = setTimeout(() => {
+      void api
+        .searchWorkspaceSymbols(s.activeProject!.id, atQuery, s.activeWorktree)
+        .then((res) => {
+          if (alive) setWsIndex(res);
+        })
+        .catch(() => {
+          if (alive) setWsIndex(null);
+        });
+    }, 90);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [atQuery, s.activeProject, s.activeWorktree]);
+
   const mentionItems = useMemo(() => {
     if (atQuery === null) return [];
     const items: { label: string; value: string; kind: string }[] = [
@@ -114,6 +139,28 @@ export function PromptComposer(props: {
       { label: "@tests", value: t("شغّل الاختبارات وتحقق من النتائج "), kind: "task" },
     ];
     const seen = new Set<string>();
+    if (wsIndex) {
+      for (const fp of wsIndex.files.slice(0, 6)) {
+        if (!seen.has(fp)) {
+          seen.add(fp);
+          items.push({ label: `@${fp}`, value: fp, kind: "file" });
+        }
+      }
+      for (const sym of wsIndex.symbols.slice(0, 6)) {
+        items.push({
+          label: `@${sym.name} (${sym.kind} · ${sym.file}:${sym.line})`,
+          value: `\`${sym.name}\` (${sym.file}:${sym.line}) `,
+          kind: "symbol",
+        });
+      }
+      for (const doc of wsIndex.docs.slice(0, 4)) {
+        items.push({
+          label: `@docs:${doc.name}`,
+          value: `<doc name="${doc.name}">\n${doc.preview}\n</doc>\n`,
+          kind: "docs",
+        });
+      }
+    }
     for (const entry of s.stream.entries) {
       if (entry.kind === "tool" && entry.input && typeof entry.input === "object") {
         const fp = (entry.input as any).file_path;
@@ -123,38 +170,73 @@ export function PromptComposer(props: {
         }
       }
     }
-    return items.filter((i) => i.label.toLowerCase().includes(atQuery)).slice(0, 8);
-  }, [atQuery, s.stream.entries, t]);
+    return items
+      .filter((i) => !atQuery || i.label.toLowerCase().includes(atQuery))
+      .slice(0, 12);
+  }, [atQuery, s.stream.entries, wsIndex, t]);
 
   useEffect(() => {
     setMenuIdx(0);
   }, [slashQuery, atQuery]);
 
-  function buildOutgoing(): string {
-    const value = text.trim();
-    const files = attachments.map((path) => tf("ملف مرفق: {path}", { path })).join("\n");
-    const imgs = pastedImages.map((img) => `[Image: ${img.name}]`).join("\n");
-    return [value, files, imgs].filter(Boolean).join("\n\n");
+  async function resolveImageAttachments(
+    imgs: { name: string; dataUrl: string; sha256?: string; mimeType?: string }[],
+  ): Promise<{ resolved: ImageAttachment[]; fallbackText: { name: string; sha256?: string }[] }> {
+    const resolved: ImageAttachment[] = [];
+    const fallbackText: { name: string; sha256?: string }[] = [];
+    for (const img of imgs) {
+      if (img.sha256 && img.mimeType) {
+        resolved.push({ sha256: img.sha256, mimeType: img.mimeType });
+        fallbackText.push({ name: img.name, sha256: img.sha256 });
+        continue;
+      }
+      try {
+        const stored = await api.storeImageBlob(img.dataUrl, img.mimeType);
+        resolved.push({ sha256: stored.sha256, mimeType: stored.mimeType });
+        fallbackText.push({ name: img.name, sha256: stored.sha256 });
+      } catch {
+        fallbackText.push({ name: img.name });
+      }
+    }
+    return { resolved, fallbackText };
   }
 
-  function submit() {
-    const outgoing = buildOutgoing();
-    if (!outgoing) return;
+  async function submit() {
+    if (!text.trim() && attachments.length === 0 && pastedImages.length === 0) return;
+    if (!props.busy && inFlight.current) return;
+    if (!props.busy) inFlight.current = true;
+    const snapText = text;
+    const snapFiles = attachments;
+    const snapImgs = pastedImages;
+    const { resolved, fallbackText } = await resolveImageAttachments(snapImgs);
+    const outgoing = [
+      snapText.trim(),
+      snapFiles.map((path) => tf("ملف مرفق: {path}", { path })).join("\n"),
+      fallbackText
+        .filter((img) => !img.sha256)
+        .map((img) => `[Image: ${img.name}]`)
+        .join("\n"),
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    const hasPayload = Boolean(outgoing || resolved.length > 0);
+    if (!hasPayload) {
+      inFlight.current = false;
+      return;
+    }
     if (props.busy) {
-      setQueued((q) => [...q, outgoing]);
+      setQueued((q) => [...q, { text: outgoing, images: resolved.length > 0 ? resolved : undefined }]);
       setText("");
       setAttachments([]);
       setPastedImages([]);
       pushToast(t("تمت إضافة الطلب إلى الطابور"), "info");
       return;
     }
-    if (inFlight.current) return;
-    inFlight.current = true;
     setText("");
     setAttachments([]);
     setPastedImages([]);
     setError("");
-    props.onSend(outgoing);
+    props.onSend(outgoing, resolved.length > 0 ? resolved : undefined);
   }
 
   function changeModel(model: string, effort: string) {
@@ -179,9 +261,26 @@ export function PromptComposer(props: {
     for (const file of Array.from(files)) {
       if (file.type.startsWith("image/")) {
         const reader = new FileReader();
+        const mimeType = file.type || "image/png";
+        const fileName = file.name || "image.png";
         reader.onload = () => {
           if (typeof reader.result === "string") {
-            setPastedImages((prev) => [...prev, { name: file.name || "image.png", dataUrl: reader.result as string }]);
+            const dataUrl = reader.result as string;
+            setPastedImages((prev) => [...prev, { name: fileName, dataUrl, mimeType }]);
+            void api
+              .storeImageBlob(dataUrl, mimeType)
+              .then((res) => {
+                setPastedImages((prev) =>
+                  prev.map((item) =>
+                    item.dataUrl === dataUrl
+                      ? { ...item, sha256: res.sha256, mimeType: res.mimeType }
+                      : item,
+                  ),
+                );
+              })
+              .catch(() => {
+                /* offline/browser preview fallback handled on submit */
+              });
           }
         };
         reader.readAsDataURL(file);
@@ -215,7 +314,10 @@ export function PromptComposer(props: {
             {queued.map((q, idx) => (
               <span className="k-attachment" key={idx}>
                 <Badge variant="info">{t("في الطابور")}</Badge>
-                <Mono>{q.slice(0, 48)}{q.length > 48 ? "…" : ""}</Mono>
+                <Mono>
+                  {(q.text || `[${q.images?.length ?? 0} img]`).slice(0, 48)}
+                  {(q.text || "").length > 48 ? "…" : ""}
+                </Mono>
                 <IconButton label={t("حذف")} onClick={() => setQueued((curr) => curr.filter((_, i) => i !== idx))}>×</IconButton>
               </span>
             ))}

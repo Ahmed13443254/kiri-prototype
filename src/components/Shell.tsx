@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useStore, wireEngine } from "../lib/store";
-import { api, type SearchHit, type SessionRow } from "../lib/engine";
+import { api, type SearchHit, type SessionRow, type WorktreeRow } from "../lib/engine";
 import { sessionTitle } from "../lib/labels";
 import { useFocusTrap } from "../lib/focus";
 import { useI18n } from "../lib/useI18n";
@@ -11,28 +11,11 @@ import { Rules } from "./Rules";
 import { DiffReview } from "./DiffReview";
 import { SettingsScreen } from "./Settings";
 import { ResumePicker } from "./ResumePicker";
+import { BottomDrawer } from "./BottomDrawer";
+import { WorktreesPanel } from "./WorktreesPanel";
 import { Badge, Button, IconButton } from "./primitives";
 
-export type ScreenId = "s01" | "s06" | "s08" | "s14";
-
-const CUSTOM_TITLES_KEY = "kiri.sessionTitles";
-
-function loadCustomTitles(): Record<string, string> {
-  try {
-    const raw = localStorage.getItem(CUSTOM_TITLES_KEY);
-    return raw ? (JSON.parse(raw) as Record<string, string>) : {};
-  } catch {
-    return {};
-  }
-}
-
-function saveCustomTitles(titles: Record<string, string>): void {
-  try {
-    localStorage.setItem(CUSTOM_TITLES_KEY, JSON.stringify(titles));
-  } catch {
-    /* ignore storage quota */
-  }
-}
+export type ScreenId = "s01" | "s06" | "s08" | "s10" | "s14";
 
 function dateGroupKey(iso?: string): "today" | "yesterday" | "older" {
   if (!iso) return "older";
@@ -111,11 +94,13 @@ export function Shell() {
   const [inspectorTab, setInspectorTab] = useState<"context" | "tasks" | "extensions">("context");
   const [resumeOpen, setResumeOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [worktrees, setWorktrees] = useState<WorktreeRow[]>([]);
   const [deleteTarget, setDeleteTarget] = useState<SessionRow>();
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [searched, setSearched] = useState(false);
-  const [customTitles, setCustomTitles] = useState<Record<string, string>>(() => loadCustomTitles());
+  const [customTitles, setCustomTitles] = useState<Record<string, string>>({});
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingValue, setEditingValue] = useState("");
   const [theme, setTheme] = useState<"light" | "dark">(() =>
@@ -137,13 +122,25 @@ export function Shell() {
     setEditingValue(displayTitle(row));
   }
 
-  function commitRename(id: string) {
+  async function commitRename(id: string) {
     const trimmed = editingValue.trim();
     setEditingId(null);
     if (!trimmed) return;
-    const next = { ...customTitles, [id]: trimmed };
-    setCustomTitles(next);
-    saveCustomTitles(next);
+    setCustomTitles((prev) => ({ ...prev, [id]: trimmed }));
+    if (s.activeProject) {
+      try {
+        await api.renameSession(s.activeProject.id, id, trimmed);
+        const sessions = await api.listSessions(s.activeProject.id);
+        useStore.setState((st) => ({
+          sessions,
+          activeSession:
+            st.activeSession?.id === id ? { ...st.activeSession, title: trimmed } : st.activeSession,
+        }));
+      } catch (e) {
+        useToast.getState().push(String(e), "error");
+        return;
+      }
+    }
     useToast.getState().push(t("تمت إعادة التسمية"), "success");
   }
 
@@ -174,6 +171,9 @@ export function Shell() {
       } else if (key === "d" && event.shiftKey) {
         event.preventDefault();
         toggleThemeRef.current();
+      } else if ((event.code === "Backquote" || key === "`") && !event.shiftKey) {
+        event.preventDefault();
+        setDrawerOpen((v) => !v);
       }
     }
     window.addEventListener("keydown", onKeyDown);
@@ -202,6 +202,25 @@ export function Shell() {
     }
     prevStatus.current = s.stream.status;
   });
+
+  useEffect(() => {
+    if (!s.activeProject || !inTauri) {
+      setWorktrees([]);
+      return;
+    }
+    let alive = true;
+    void api
+      .listWorktrees(s.activeProject.id)
+      .then((res) => {
+        if (alive) setWorktrees(res.isGitRepo ? res.worktrees : []);
+      })
+      .catch(() => {
+        if (alive) setWorktrees([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [s.activeProject, route, inTauri]);
 
   const sessionGroups = useMemo(() => {
     const groups: { key: "today" | "yesterday" | "older"; label: string; rows: SessionRow[] }[] = [
@@ -270,6 +289,7 @@ export function Shell() {
   const pageTitle =
     route === "s08" ? t("مراجعة التغييرات") :
     route === "s06" ? t("القواعد") :
+    route === "s10" ? t("فروع العمل (Worktrees)") :
     route === "s14" ? t("الإعدادات") :
     s.activeSession ? displayTitle(s.activeSession) : t("محادثة جديدة");
 
@@ -325,6 +345,24 @@ export function Shell() {
 
           <span className="k-topbar__sep" aria-hidden="true">/</span>
           <span className="k-topbar__crumb">{pageTitle}</span>
+
+          {worktrees.length > 1 ? (
+            <select
+              className="k-project-pill__select k-wt-select"
+              aria-label={t("شجرة العمل النشطة")}
+              value={s.activeWorktree || s.activeProject?.path || ""}
+              onChange={(event) => {
+                const chosen = event.target.value;
+                s.setActiveWorktree(chosen === s.activeProject?.path ? undefined : chosen);
+              }}
+            >
+              {worktrees.map((wt) => (
+                <option key={wt.path} value={wt.path}>
+                  {wt.isMain ? t("المسار الرئيسي") : wt.branch || wt.path}
+                </option>
+              ))}
+            </select>
+          ) : null}
         </div>
 
         <div className="k-topbar__end">
@@ -333,6 +371,17 @@ export function Shell() {
           ) : s.stream.status === "running" ? (
             <Badge variant="running"><span className="k-dot" aria-hidden="true" />{t("يعمل")}</Badge>
           ) : null}
+
+          <button
+            type="button"
+            className={`k-pillbtn ${drawerOpen ? "is-active" : ""}`}
+            onClick={() => setDrawerOpen((v) => !v)}
+            aria-pressed={drawerOpen}
+            title={t("الطرفية والمشكلات (Ctrl+`)")}
+          >
+            <span>{t("الطرفية")}</span>
+            {s.diagnostics.length > 0 ? <Badge variant="warning">{s.diagnostics.length}</Badge> : null}
+          </button>
 
           <button
             type="button"
@@ -433,6 +482,14 @@ export function Shell() {
                 >
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3 4 6v5c0 5 3.4 8.4 8 10 4.6-1.6 8-5 8-10V6l-8-3Zm-3 9 2 2 4-4" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>
                   <span>{t("القواعد")}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`k-sideitem ${route === "s10" ? "is-active" : ""}`}
+                  onClick={() => setScreen("s10")}
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm12-12a9 9 0 0 1-9 9" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>
+                  <span>{t("فروع العمل (Worktrees)")}</span>
                 </button>
                 <button
                   type="button"
@@ -559,17 +616,21 @@ export function Shell() {
         ) : null}
 
         <div className="k-studio__body">
-          {route === "s01" ? (
-            <ChatWorkspace
-              inspectorOpen={inspectorOpen}
-              inspectorTab={inspectorTab}
-              onChangeInspector={(tab) => { setInspectorTab(tab); setInspectorOpen(true); }}
-              onCloseInspector={() => setInspectorOpen(false)}
-            />
-          ) : null}
-          {route === "s06" ? <Rules /> : null}
-          {route === "s08" ? <DiffReview /> : null}
-          {route === "s14" ? <SettingsScreen /> : null}
+          <div className="k-studio__view">
+            {route === "s01" ? (
+              <ChatWorkspace
+                inspectorOpen={inspectorOpen}
+                inspectorTab={inspectorTab}
+                onChangeInspector={(tab) => { setInspectorTab(tab); setInspectorOpen(true); }}
+                onCloseInspector={() => setInspectorOpen(false)}
+              />
+            ) : null}
+            {route === "s06" ? <Rules /> : null}
+            {route === "s08" ? <DiffReview /> : null}
+            {route === "s10" ? <WorktreesPanel /> : null}
+            {route === "s14" ? <SettingsScreen /> : null}
+          </div>
+          <BottomDrawer open={drawerOpen} onClose={() => setDrawerOpen(false)} />
         </div>
       </div>
 

@@ -53,7 +53,7 @@ pub struct SessionConfig {
     pub disallowed_tools: Option<Vec<String>>,
     pub session_id: String,
     pub one_shot_prompt: Option<String>,
-    pub api_key: String,
+    pub api_key: crate::secret::SecretString,
     pub base_url: String,
     /// Which wire protocol `base_url` speaks. Defaults to Anthropic so an
     /// older host that passes no flag keeps working unchanged.
@@ -67,6 +67,16 @@ impl SessionConfig {
 }
 
 pub fn from_cli(c: Cli) -> Result<SessionConfig> {
+    let api_key = crate::secret::SecretString::new(
+        std::env::var("KIRI_PROVIDER_KEY")
+            .or_else(|_| std::env::var("ANTHROPIC_API_KEY"))
+            .or_else(|_| std::env::var("KIRI_MODEL_KEY"))
+            .unwrap_or_default(),
+    );
+    from_cli_with_key(c, api_key)
+}
+
+pub fn from_cli_with_key(c: Cli, env_key: crate::secret::SecretString) -> Result<SessionConfig> {
     let cwd = match c.cwd {
         Some(p) => PathBuf::from(p),
         None => std::env::current_dir().context("cwd")?,
@@ -93,9 +103,7 @@ pub fn from_cli(c: Cli) -> Result<SessionConfig> {
     // `KIRI_PROVIDER_KEY` wins over the legacy variable: the host injects it per
     // provider, and a stale `ANTHROPIC_API_KEY` in the user's shell must not
     // silently authenticate a different vendor.
-    let api_key = std::env::var("KIRI_PROVIDER_KEY")
-        .or_else(|_| std::env::var("ANTHROPIC_API_KEY"))
-        .unwrap_or_default();
+    let api_key = env_key;
 
     let provider_kind = c
         .provider_kind

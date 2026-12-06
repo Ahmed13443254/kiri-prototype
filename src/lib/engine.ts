@@ -173,6 +173,85 @@ export interface TranscriptRow {
   updatedAt: string;
 }
 
+export interface ImageAttachment {
+  sha256: string;
+  mimeType: string;
+}
+
+export interface GitDiffFileStat {
+  path: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface GitDiffScopeResult {
+  isGitRepo: boolean;
+  scope: string;
+  diff: string;
+  files: GitDiffFileStat[];
+}
+
+export interface CronJobRow {
+  id: string;
+  sessionId: string;
+  cron: string;
+  prompt: string;
+  recurring: boolean;
+  enabled: boolean;
+  lastRun?: string | null;
+  nextRun?: string | null;
+  useWorktree: boolean;
+  createdAt: string;
+}
+
+export interface IndexedSymbol {
+  name: string;
+  kind: string;
+  file: string;
+  line: number;
+}
+
+export interface IndexedDoc {
+  name: string;
+  path: string;
+  preview: string;
+}
+
+export interface WorkspaceIndexResult {
+  files: string[];
+  symbols: IndexedSymbol[];
+  docs: IndexedDoc[];
+}
+
+export interface WorktreeRow {
+  path: string;
+  head: string;
+  branch: string;
+  bare: boolean;
+  isMain: boolean;
+}
+
+export interface WorktreeListResult {
+  isGitRepo: boolean;
+  worktrees: WorktreeRow[];
+}
+
+export interface DiagnosticItem {
+  file: string;
+  line: number;
+  column: number;
+  severity: string;
+  code?: string | null;
+  message: string;
+}
+
+export interface EngineLogEntry {
+  id: string;
+  at: string;
+  kind: "api" | "cache" | "mcp" | "diag" | "warn" | "info";
+  text: string;
+}
+
 export const api = {
   openProject: (path: string, name?: string) =>
     invoke<ProjectRow>("open_project", { path, name }),
@@ -209,8 +288,8 @@ export const api = {
     providerId?: string;
   }) => invoke<{ sessionId: string; pid: number }>("spawn_session", args),
 
-  sendPrompt: (sessionId: string, text: string) =>
-    invoke<void>("send_prompt", { sessionId, text }),
+  sendPrompt: (sessionId: string, text: string, images?: ImageAttachment[]) =>
+    invoke<void>("send_prompt", { sessionId, text, images }),
 
   interrupt: (sessionId: string, cancelQueued = false) =>
     invoke<{ requestId: string }>("interrupt_session", { sessionId, cancelQueued }),
@@ -340,7 +419,83 @@ export const api = {
 
   saveExtension: (projectId: string, kind: "mcp" | "skill" | "agent" | "tool", payload: Record<string, unknown>) =>
     invoke<{ ok: boolean; path: string }>("save_extension", { projectId, kind, payload }),
+
+  renameSession: (projectId: string, sessionId: string, title: string) =>
+    invoke<void>("rename_session", { projectId, sessionId, title }),
+
+  storeImageBlob: (dataBase64: string, mimeType?: string) =>
+    invoke<{ sha256: string; mimeType: string; bytes: number }>("store_image_blob", {
+      dataBase64,
+      mimeType,
+    }),
+
+  gitDiffScope: (projectId: string, scopeKind: "working" | "committed" | "branch", cwd?: string) =>
+    invoke<GitDiffScopeResult>("git_diff_scope", { projectId, scopeKind, cwd }),
+
+  listCronJobs: (projectId: string) =>
+    invoke<CronJobRow[]>("list_cron_jobs", { projectId }),
+
+  createCronJob: (args: {
+    projectId: string;
+    cron: string;
+    prompt: string;
+    sessionId?: string;
+    recurring?: boolean;
+    useWorktree?: boolean;
+  }) => invoke<{ id: string }>("create_cron_job", args),
+
+  toggleCronJob: (id: string, enabled: boolean) =>
+    invoke<void>("toggle_cron_job", { id, enabled }),
+
+  deleteCronJob: (id: string) => invoke<void>("delete_cron_job", { id }),
+
+  getV2Config: <T = Record<string, unknown>>(
+    projectId: string,
+    section: "model_routing" | "auto_approve_matrix" | "sandbox_config" | "guardrails_config",
+  ) => invoke<T>("get_v2_config", { projectId, section }),
+
+  saveV2Config: (
+    projectId: string,
+    section: "model_routing" | "auto_approve_matrix" | "sandbox_config" | "guardrails_config",
+    config: unknown,
+  ) => invoke<void>("save_v2_config", { projectId, section, config }),
+
+  searchWorkspaceSymbols: (projectId: string, query: string, cwd?: string) =>
+    invoke<WorkspaceIndexResult>("search_workspace_symbols", { projectId, query, cwd }),
+
+  ptySpawn: (projectId: string, cwd?: string, rows = 24, cols = 80) =>
+    invoke<{ ptyId: string; cwd: string }>("pty_spawn", { projectId, cwd, rows, cols }),
+
+  ptyWrite: (ptyId: string, data: string) =>
+    invoke<void>("pty_write", { ptyId, data }),
+
+  ptyResize: (ptyId: string, rows: number, cols: number) =>
+    invoke<void>("pty_resize", { ptyId, rows, cols }),
+
+  ptyKill: (ptyId: string) =>
+    invoke<void>("pty_kill", { ptyId }),
+
+  listWorktrees: (projectId: string) =>
+    invoke<WorktreeListResult>("list_worktrees", { projectId }),
+
+  createWorktree: (projectId: string, branch: string, baseRef?: string) =>
+    invoke<{ path: string; branch: string }>("create_worktree", { projectId, branch, baseRef }),
+
+  removeWorktree: (projectId: string, path: string, force = false) =>
+    invoke<void>("remove_worktree", { projectId, path, force }),
 };
+
+export async function onPtyOutput(
+  cb: (ev: { ptyId: string; data: string }) => void,
+): Promise<UnlistenFn> {
+  return listen<{ ptyId: string; data: string }>("pty://output", (e) => cb(e.payload));
+}
+
+export async function onPtyExit(
+  cb: (ev: { ptyId: string }) => void,
+): Promise<UnlistenFn> {
+  return listen<{ ptyId: string }>("pty://exit", (e) => cb(e.payload));
+}
 
 /** Subscribe to the host's engine pump. Order is the pipe's order. */
 export async function onEngineEvent(

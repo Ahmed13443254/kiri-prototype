@@ -130,6 +130,7 @@ fn translate_message(msg: &Value, out: &mut Vec<Value>) {
         }
         Value::Array(blocks) => {
             let mut text_parts: Vec<String> = Vec::new();
+            let mut image_parts: Vec<Value> = Vec::new();
             let mut tool_calls: Vec<Value> = Vec::new();
             let mut tool_results: Vec<Value> = Vec::new();
             let mut reasoning = String::new();
@@ -139,6 +140,32 @@ fn translate_message(msg: &Value, out: &mut Vec<Value>) {
                     "text" => {
                         if let Some(text) = block.get("text").and_then(Value::as_str) {
                             text_parts.push(text.to_string());
+                        }
+                    }
+                    "image_blob" => {
+                        let sha = block.get("sha256").and_then(Value::as_str).unwrap_or("");
+                        let mime = block
+                            .get("mime_type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("image/png");
+                        if let Some(bytes) = crate::api::resolve_image_blob_bytes(sha) {
+                            use base64::Engine as _;
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                            image_parts.push(json!({
+                                "type": "image_url",
+                                "image_url": {"url": format!("data:{mime};base64,{b64}")},
+                            }));
+                        }
+                    }
+                    "image" => {
+                        if let (Some(mime), Some(data)) = (
+                            block.pointer("/source/media_type").and_then(Value::as_str),
+                            block.pointer("/source/data").and_then(Value::as_str),
+                        ) {
+                            image_parts.push(json!({
+                                "type": "image_url",
+                                "image_url": {"url": format!("data:{mime};base64,{data}")},
+                            }));
                         }
                     }
                     "thinking" => {
@@ -187,6 +214,14 @@ fn translate_message(msg: &Value, out: &mut Vec<Value>) {
                     message["reasoning_content"] = json!(reasoning);
                 }
                 out.push(message);
+            } else if !image_parts.is_empty() {
+                let mut parts: Vec<Value> = Vec::new();
+                let text = text_parts.join("\n");
+                if !text.is_empty() {
+                    parts.push(json!({"type": "text", "text": text}));
+                }
+                parts.extend(image_parts);
+                out.push(json!({"role": role, "content": parts}));
             } else if !text_parts.is_empty() || !reasoning.is_empty() {
                 let mut message = json!({"role": role, "content": text_parts.join("\n")});
                 if !reasoning.is_empty() {
@@ -486,12 +521,12 @@ pub(crate) async fn probe(
         ProviderKind::OpenAi => (
             "/chat/completions",
             "authorization",
-            format!("Bearer {}", client.api_key),
+            format!("Bearer {}", client.api_key.expose()),
         ),
         ProviderKind::Anthropic => (
             "/v1/messages",
             "x-api-key",
-            client.api_key.clone(),
+            client.api_key.expose().to_string(),
         ),
     };
     let mut req = client
@@ -524,7 +559,7 @@ pub(crate) async fn try_stream_openai(
     let resp = client
         .http
         .post(format!("{}/chat/completions", client.base))
-        .header("authorization", format!("Bearer {}", client.api_key))
+        .header("authorization", format!("Bearer {}", client.api_key.expose()))
         .header("content-type", "application/json")
         .json(&body)
         .send()
@@ -735,5 +770,22 @@ mod tests {
         // The call survives with its raw payload so the user sees the failure
         // instead of an empty tool call.
         assert_eq!(tool["input"]["_raw"], "{not json");
+    }
+
+    #[test]
+    fn to_openai_request_strips_all_cache_control_metadata() {
+        let rt = crate::runtime::tests::test_runtime();
+        let req = json!({
+            "model": "gpt-4o",
+            "system": crate::agent::build_system_blocks(&rt),
+            "tools": crate::agent::build_tools_cached(&rt),
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]}],
+        });
+        let translated = to_openai_request(&req);
+        let serialized = serde_json::to_string(&translated).unwrap();
+        assert!(
+            !serialized.contains("cache_control"),
+            "OpenAI payload must strip all cache_control metadata: {serialized}"
+        );
     }
 }

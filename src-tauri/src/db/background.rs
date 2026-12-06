@@ -140,8 +140,8 @@ pub fn claim_due_wakeups(conn: &Connection, limit: i64) -> Result<Vec<(String, S
 
 pub fn claim_due_crons(conn: &Connection, limit: i64) -> Result<Vec<Value>> {
     let mut st = conn.prepare(
-        "select id, session_id, cron, prompt, recurring, next_run
-           from cron_jobs where enabled = 1 and next_run <= ?1
+        "select id, session_id, cron, prompt, recurring, next_run, project_id, coalesce(use_worktree, 0)
+           from cron_jobs where enabled = 1 and next_run is not null and next_run <= ?1
           order by next_run asc limit ?2",
     )?;
     let rows = st.query_map(params![now(), limit], |r| {
@@ -152,6 +152,8 @@ pub fn claim_due_crons(conn: &Connection, limit: i64) -> Result<Vec<Value>> {
             "prompt": r.get::<_, String>(3)?,
             "recurring": r.get::<_, i64>(4)? != 0,
             "nextRun": r.get::<_, String>(5)?,
+            "projectId": r.get::<_, Option<String>>(6)?,
+            "useWorktree": r.get::<_, i64>(7)? != 0,
         }))
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -181,13 +183,63 @@ pub fn delete_cron(conn: &Connection, session_id: &str, id: &str) -> Result<()> 
     Ok(())
 }
 
+pub fn add_cron_for_project(
+    conn: &Connection,
+    project_id: &str,
+    session_id: &str,
+    cron: &str,
+    prompt: &str,
+    recurring: bool,
+    use_worktree: bool,
+) -> Result<String> {
+    let id = format!("cron-{}", uuid::Uuid::new_v4().simple());
+    conn.execute(
+        "insert into cron_jobs (id, session_id, project_id, cron, prompt, recurring, durable, enabled, use_worktree, next_run)
+         values (?1, ?2, ?3, ?4, ?5, ?6, 1, 1, ?7, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+        params![id, session_id, project_id, cron, prompt, recurring as i64, use_worktree as i64],
+    )?;
+    Ok(id)
+}
+
+pub fn list_crons(conn: &Connection, project_id: &str) -> Result<Vec<Value>> {
+    let mut st = conn.prepare(
+        "select id, session_id, cron, prompt, recurring, enabled, last_run, next_run, coalesce(use_worktree, 0), created_at
+           from cron_jobs
+          where project_id = ?1 or session_id in (select id from sessions where project_id = ?1)
+          order by created_at desc",
+    )?;
+    let rows = st.query_map([project_id], |r| {
+        Ok(json!({
+            "id": r.get::<_, String>(0)?,
+            "sessionId": r.get::<_, String>(1)?,
+            "cron": r.get::<_, String>(2)?,
+            "prompt": r.get::<_, String>(3)?,
+            "recurring": r.get::<_, i64>(4)? != 0,
+            "enabled": r.get::<_, i64>(5)? != 0,
+            "lastRun": r.get::<_, Option<String>>(6)?,
+            "nextRun": r.get::<_, Option<String>>(7)?,
+            "useWorktree": r.get::<_, i64>(8)? != 0,
+            "createdAt": r.get::<_, String>(9)?,
+        }))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn toggle_cron(conn: &Connection, id: &str, enabled: bool) -> Result<()> {
+    conn.execute(
+        "update cron_jobs set enabled = ?1 where id = ?2",
+        params![enabled as i64, id],
+    )?;
+    Ok(())
+}
+
 /// Move a cron job to its next occurrence and disable it when it was one-shot.
 pub fn advance_cron(conn: &Connection, id: &str, _cron: &str, recurring: bool) -> Result<()> {
     let step: i64 = if recurring { 1 } else { 0 };
     conn.execute(
         "update cron_jobs
             set last_run = ?1,
-                next_run = case when ?2 = 1 then datetime('now', '+1 minute') else null end,
+                next_run = case when ?2 = 1 then strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 minute') else null end,
                 enabled  = case when ?2 = 1 then enabled else 0 end
           where id = ?3",
         params![now(), step, id],

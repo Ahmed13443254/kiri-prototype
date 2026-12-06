@@ -48,29 +48,60 @@ pub fn search(
         .map(|w| format!("\"{w}\"*"))
         .collect::<Vec<_>>()
         .join(" OR ");
-    let mut st = conn.prepare(
-        "select m.session_id, m.id, b.id, b.kind,
-                snippet(blocks_fts, 0, '[', ']', '...', 24),
-                s.title, m.created_at
-           from blocks_fts f
-           join blocks b on b.id = f.rowid
-           join messages m on m.id = b.message_id
-           join sessions s on s.id = m.session_id
-          where blocks_fts match ?1 and s.project_id = ?2
-          order by rank limit ?3",
+    let mut out: Vec<Hit> = {
+        let mut st = conn.prepare(
+            "select m.session_id, m.id, b.id, b.kind,
+                    snippet(blocks_fts, 0, '[', ']', '...', 24),
+                    s.title, m.created_at
+               from blocks_fts f
+               join blocks b on b.id = f.rowid
+               join messages m on m.id = b.message_id
+               join sessions s on s.id = m.session_id
+              where blocks_fts match ?1 and s.project_id = ?2
+              order by rank limit ?3",
+        )?;
+        let rows = st.query_map(params![escaped.as_str(), project_id, limit], |r| {
+            Ok(Hit {
+                session_id: r.get(0)?,
+                message_id: r.get(1)?,
+                block_id: r.get(2)?,
+                kind: r.get(3)?,
+                snippet: r.get(4)?,
+                session_title: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    // Also include sessions whose persisted `sessions.title` matches the query.
+    let title_pat = format!("%{}%", tokens.join("%"));
+    let mut title_st = conn.prepare(
+        "select s.id, coalesce(s.title, ''), s.updated_at
+           from sessions s
+          where s.project_id = ?1 and s.title is not null and lower(s.title) like lower(?2)
+          order by s.updated_at desc limit ?3",
     )?;
-    let rows = st.query_map(params![escaped.as_str(), project_id, limit], |r| {
+    let title_hits = title_st.query_map(params![project_id, title_pat, limit], |r| {
+        let sid: String = r.get(0)?;
+        let stitle: String = r.get(1)?;
+        let at: String = r.get(2)?;
         Ok(Hit {
-            session_id: r.get(0)?,
-            message_id: r.get(1)?,
-            block_id: r.get(2)?,
-            kind: r.get(3)?,
-            snippet: r.get(4)?,
-            session_title: r.get(5)?,
-            created_at: r.get(6)?,
+            session_id: sid.clone(),
+            message_id: format!("title-{sid}"),
+            block_id: 0,
+            kind: "session_title".into(),
+            snippet: stitle.clone(),
+            session_title: Some(stitle),
+            created_at: at,
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    for hit in title_hits.flatten() {
+        if !out.iter().any(|existing| existing.session_id == hit.session_id && existing.kind == "session_title") {
+            out.push(hit);
+        }
+    }
+    Ok(out)
 }
 
 pub fn export_markdown(

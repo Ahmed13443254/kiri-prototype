@@ -7,6 +7,9 @@ import {
   onEngineEvent,
   onEngineExited,
   onEngineLagged,
+  type DiagnosticItem,
+  type EngineLogEntry,
+  type ImageAttachment,
   type ProjectRow,
   type SessionRow,
   type MessageRow,
@@ -41,15 +44,21 @@ function applyLine(st: SessionState, line: EngineLine): SessionState {
 }
 
 interface Store {
-  screen: "s01" | "s06" | "s08" | "s14";
+  screen: "s01" | "s06" | "s08" | "s10" | "s14";
   setScreen: (id: Store["screen"]) => void;
   lang: Lang;
   setLang: (lang: Lang) => void;
   projects: ProjectRow[];
   activeProject?: ProjectRow;
+  activeWorktree?: string;
+  setActiveWorktree: (path?: string) => void;
   sessions: SessionRow[];
   activeSession?: SessionRow;
   stream: SessionState;
+  diagnostics: DiagnosticItem[];
+  clearDiagnostics: () => void;
+  engineLogs: EngineLogEntry[];
+  clearEngineLogs: () => void;
   lagged: number;
   loading: boolean;
   error?: string;
@@ -64,7 +73,7 @@ interface Store {
   selectSession: (s: SessionRow) => Promise<void>;
   deleteSession: (s: SessionRow) => Promise<void>;
   newSession: () => Promise<SessionRow | undefined>;
-  send: (text: string) => Promise<void>;
+  send: (text: string, images?: ImageAttachment[]) => Promise<void>;
   interrupt: (cancelQueued?: boolean) => Promise<void>;
   decide: (
     requestId: string,
@@ -191,7 +200,7 @@ applyLang(initialLang);
 let sending = false;
 
 export const useStore = create<Store>((set, get) => {
-  async function sendInner(text: string): Promise<void> {
+  async function sendInner(text: string, images?: ImageAttachment[]): Promise<void> {
     let s = get().activeSession;
     if (!s) {
       s = await get().newSession();
@@ -201,6 +210,10 @@ export const useStore = create<Store>((set, get) => {
     if (current.sessionId !== s.id) {
       set({ stream: { ...emptyState(s.id), model: s.model }, error: undefined });
     }
+    const displayText =
+      images && images.length > 0 && !text.trim()
+        ? `[${images.length} image${images.length > 1 ? "s" : ""}]`
+        : text;
     set({
       stream: {
         ...get().stream,
@@ -210,7 +223,7 @@ export const useStore = create<Store>((set, get) => {
           {
             kind: "user",
             id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-            text,
+            text: displayText,
             at: new Date().toISOString(),
           },
         ],
@@ -218,7 +231,7 @@ export const useStore = create<Store>((set, get) => {
       error: undefined,
     });
     try {
-      await api.sendPrompt(s.id, text);
+      await api.sendPrompt(s.id, text, images);
     } catch (e) {
       const project = get().activeProject;
       if (project && String(e).includes("no live engine")) {
@@ -232,7 +245,7 @@ export const useStore = create<Store>((set, get) => {
             resume: s.id,
             providerId: get().activeProvider?.id,
           });
-          await api.sendPrompt(p.sessionId, text);
+          await api.sendPrompt(p.sessionId, text, images);
           return;
         } catch (resumeError) {
           set({ stream: { ...get().stream, status: "error" }, error: String(resumeError) });
@@ -253,8 +266,14 @@ export const useStore = create<Store>((set, get) => {
     set({ lang });
   },
   projects: [],
+  activeWorktree: undefined,
+  setActiveWorktree: (path) => set({ activeWorktree: path }),
   sessions: [],
   stream: idle(),
+  diagnostics: [],
+  clearDiagnostics: () => set({ diagnostics: [] }),
+  engineLogs: [],
+  clearEngineLogs: () => set({ engineLogs: [] }),
   lagged: 0,
   loading: false,
   providers: [],
@@ -315,9 +334,35 @@ export const useStore = create<Store>((set, get) => {
   },
 
   async selectProject(p) {
-    set({ activeProject: p, loading: true, error: undefined });
+    set({ activeProject: p, activeWorktree: undefined, loading: true, error: undefined });
     try {
-      const sessions = await api.listSessions(p.id);
+      let sessions = await api.listSessions(p.id);
+      // One-time migration of legacy localStorage session titles into SQLite.
+      try {
+        const raw = localStorage.getItem("kiri.sessionTitles");
+        if (raw) {
+          const map = JSON.parse(raw) as Record<string, string>;
+          const ids = new Set(sessions.map((x) => x.id));
+          let migrated = false;
+          for (const [sid, title] of Object.entries(map)) {
+            if (ids.has(sid) && typeof title === "string" && title.trim()) {
+              await api.renameSession(p.id, sid, title.trim()).catch(() => {});
+              delete map[sid];
+              migrated = true;
+            }
+          }
+          if (Object.keys(map).length === 0) {
+            localStorage.removeItem("kiri.sessionTitles");
+          } else if (migrated) {
+            localStorage.setItem("kiri.sessionTitles", JSON.stringify(map));
+          }
+          if (migrated) {
+            sessions = await api.listSessions(p.id);
+          }
+        }
+      } catch {
+        /* ignore malformed legacy localStorage */
+      }
       set({ sessions, loading: false });
       const first = sessions.find((s) => s.status === "active") ?? sessions[0];
       if (first) {
@@ -404,7 +449,7 @@ export const useStore = create<Store>((set, get) => {
     try {
       const p = await api.spawnSession({
         projectId: project.id,
-        cwd: project.path,
+        cwd: get().activeWorktree || project.path,
         model: model || undefined,
         effort: effort || undefined,
         permissionMode: mode,
@@ -453,8 +498,8 @@ export const useStore = create<Store>((set, get) => {
     }
   },
 
-  async send(text) {
-    if (!text.trim()) return;
+  async send(text, images) {
+    if (!text.trim() && (!images || images.length === 0)) return;
     // Two guards, not one. `PromptComposer` blocks on `busy`, but the store is
     // also reached from the retry button and from resume, and a double-submit
     // there would push the same prompt twice into a live engine.
@@ -462,7 +507,7 @@ export const useStore = create<Store>((set, get) => {
     if (get().stream.status === "running") return;
     sending = true;
     try {
-      await sendInner(text);
+      await sendInner(text, images);
     } finally {
       sending = false;
     }
@@ -601,6 +646,73 @@ export const useStore = create<Store>((set, get) => {
   },
 
   handleLine(sessionId, line) {
+    // Capture diagnostics & structured engine telemetry for the BottomDrawer tabs.
+    const anyLine = line as any;
+    const nowIso = new Date().toLocaleTimeString([], { hour12: false });
+    if (anyLine?.type === "diagnostics") {
+      const file = String(anyLine.file ?? "");
+      const checker = String(anyLine.checker ?? "checker");
+      const incoming = Array.isArray(anyLine.items) ? (anyLine.items as DiagnosticItem[]) : [];
+      set((st) => {
+        const kept = file
+          ? st.diagnostics.filter((d) => d.file !== file)
+          : [];
+        const logEntry: EngineLogEntry = {
+          id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          at: nowIso,
+          kind: "diag",
+          text: `${checker}: ${incoming.length} problem(s)${file ? ` (${file})` : ""}`,
+        };
+        return {
+          diagnostics: [...incoming, ...kept].slice(0, 100),
+          engineLogs: [...st.engineLogs, logEntry].slice(-200),
+        };
+      });
+    } else if (anyLine?.type === "system") {
+      const sub = String(anyLine.subtype ?? "");
+      let logEntry: EngineLogEntry | null = null;
+      if (sub === "init") {
+        const mcps = Array.isArray(anyLine.mcp_servers) ? anyLine.mcp_servers : [];
+        const mcpDesc = mcps
+          .map((m: any) => `${m?.name ?? "?"}:${m?.status ?? "?"}`)
+          .join(", ");
+        logEntry = {
+          id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          at: nowIso,
+          kind: "mcp",
+          text: `init model=${anyLine.model ?? ""} mode=${anyLine.permissionMode ?? ""}${mcpDesc ? ` | mcp=[${mcpDesc}]` : ""}`,
+        };
+      } else if (sub === "informational" && anyLine.message) {
+        logEntry = {
+          id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          at: nowIso,
+          kind: anyLine.level === "warning" ? "warn" : "info",
+          text: String(anyLine.message),
+        };
+      } else if (sub === "compact_boundary") {
+        logEntry = {
+          id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          at: nowIso,
+          kind: "cache",
+          text: `compact ${anyLine.pre_tokens ?? "?"} -> ${anyLine.post_tokens ?? "?"} tokens`,
+        };
+      }
+      if (logEntry) {
+        set((st) => ({ engineLogs: [...st.engineLogs, logEntry!].slice(-200) }));
+      }
+    } else if (anyLine?.type === "result") {
+      const u = anyLine.usage ?? {};
+      const cacheRead = Number(u.cache_read_input_tokens ?? 0);
+      const cacheCreate = Number(u.cache_creation_input_tokens ?? 0);
+      const logEntry: EngineLogEntry = {
+        id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        at: nowIso,
+        kind: cacheRead > 0 ? "cache" : "api",
+        text: `turn ${anyLine.subtype ?? "done"} ${anyLine.duration_ms ?? 0}ms | in=${u.input_tokens ?? 0} out=${u.output_tokens ?? 0} cache_read=${cacheRead} cache_write=${cacheCreate}`,
+      };
+      set((st) => ({ engineLogs: [...st.engineLogs, logEntry].slice(-200) }));
+    }
+
     // Read the stream inside the `set` updater, never once up front: several
     // lines can arrive before React re-renders, and a snapshot taken at entry
     // would make each of them overwrite the previous one's work.

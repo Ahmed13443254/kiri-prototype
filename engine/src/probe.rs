@@ -62,7 +62,7 @@ async fn probe_anthropic(client: &Client, model: &str) -> (bool, Option<u16>, St
     let req = client
         .http
         .post(format!("{}/v1/messages", client.base))
-        .header("x-api-key", &client.api_key)
+        .header("x-api-key", client.api_key.expose())
         .header("anthropic-version", crate::api::ANTHROPIC_VERSION)
         .header("content-type", "application/json")
         .json(&body);
@@ -79,7 +79,7 @@ async fn probe_openai(client: &Client, model: &str) -> (bool, Option<u16>, Strin
     let req = client
         .http
         .post(format!("{}/chat/completions", client.base))
-        .header("authorization", format!("Bearer {}", client.api_key))
+        .header("authorization", format!("Bearer {}", client.api_key.expose()))
         .header("content-type", "application/json")
         .json(&body);
     send_and_classify(req).await

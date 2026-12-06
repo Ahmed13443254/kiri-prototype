@@ -90,6 +90,19 @@ pub fn set_session_mode(conn: &Connection, id: &str, mode: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn rename_session(conn: &Connection, scope: &Scope, id: &str, title: &str) -> Result<()> {
+    scope.require_write()?;
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("session title cannot be empty");
+    }
+    conn.execute(
+        "update sessions set title = ?1, updated_at = ?2 where id = ?3 and project_id = ?4",
+        params![trimmed, now(), id, scope.project_id],
+    )?;
+    Ok(())
+}
+
 pub fn touch_session(conn: &Connection, id: &str) -> Result<()> {
     conn.execute(
         "update sessions set updated_at = ?1, cost_micros =

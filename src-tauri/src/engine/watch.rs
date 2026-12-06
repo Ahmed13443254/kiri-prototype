@@ -7,7 +7,7 @@
 //
 // A 1 s poll is the debounce (architecture.md). A burst of appends is one pass.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,6 +21,10 @@ use crate::db::{transcript, Db, Scope};
 
 pub struct Watcher {
     files: Mutex<HashMap<PathBuf, Cursor>>,
+    /// Sessions currently driven by a live `LiveIndex`. While a session is live,
+    /// `Watcher::tick` skips its `.jsonl` file so `LiveIndex` is the sole SQLite
+    /// writer and there is zero write contention.
+    live_sessions: Mutex<HashSet<String>>,
 }
 
 pub struct Cursor {
@@ -33,7 +37,16 @@ impl Watcher {
     pub fn new() -> Self {
         Self {
             files: Mutex::new(HashMap::new()),
+            live_sessions: Mutex::new(HashSet::new()),
         }
+    }
+
+    pub async fn mark_live(&self, session_id: &str) {
+        self.live_sessions.lock().await.insert(session_id.to_string());
+    }
+
+    pub async fn unmark_live(&self, session_id: &str) {
+        self.live_sessions.lock().await.remove(session_id);
     }
 
     pub async fn register(&self, path: PathBuf, session_id: String, project_id: String, offset: u64) {
@@ -103,9 +116,11 @@ impl Watcher {
     }
 
     pub async fn tick(&self, db: &Arc<Db>) -> Result<usize> {
+        let live_set = self.live_sessions.lock().await.clone();
         let snapshot: Vec<(PathBuf, String, String, u64)> = {
             let f = self.files.lock().await;
             f.iter()
+                .filter(|(_, c)| !live_set.contains(&c.session_id))
                 .map(|(p, c)| (p.clone(), c.session_id.clone(), c.project_id.clone(), c.offset))
                 .collect()
         };
@@ -224,9 +239,10 @@ pub async fn index_line(db: &Arc<Db>, scope: &Scope, session_id: &str, v: &Value
     let uuid2 = uuid.clone();
     let session2 = session_id.to_string();
     let created2 = created.clone();
+    let seq_id = v.get("seq_id").and_then(Value::as_i64);
 
     db.write(scope, |tx| {
-        let inserted = transcript::insert_message(
+        let inserted = transcript::insert_message_with_seq(
             tx,
             &uuid2,
             &session2,
@@ -237,6 +253,7 @@ pub async fn index_line(db: &Arc<Db>, scope: &Scope, session_id: &str, v: &Value
             sidechain,
             &content_json,
             &created2,
+            seq_id,
         )?;
         if !inserted {
             return Ok(false);
@@ -484,5 +501,155 @@ mod tests {
 
         db.checkpoint().ok();
         println!("proof db kept at: {}", db_path.display());
+    }
+
+    /// Concurrency stress test: 3 concurrent LiveIndex writers pumping events with
+    /// monotonic `seq_id` into one SQLite DB must complete with zero SQLITE_BUSY
+    /// failures and persist every message row + `seq_id`.
+    #[tokio::test]
+    async fn concurrent_live_writers_never_hit_sqlite_busy() {
+        let dir = std::env::temp_dir().join(format!("kiri-stress-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("index.sqlite3")).expect("open");
+
+        let proj = db
+            .read(&Scope::root(), |c| {
+                Ok(projects::open_project(c, "C:/kiri-stress", "stress")?)
+            })
+            .unwrap();
+        let scope = Scope::write_all(Scope::read(proj.id.clone()));
+
+        let mut handles = Vec::new();
+        for w in 0..3 {
+            let sid = format!("stress-sess-{w}");
+            db.write(&scope, |tx| {
+                history::upsert_session(
+                    tx,
+                    &proj.id,
+                    None,
+                    &sid,
+                    Some(&sid),
+                    "fake",
+                    None,
+                    "default",
+                    "t.jsonl",
+                    None,
+                    None,
+                )
+            })
+            .unwrap();
+
+            let live = crate::engine::ingester::LiveIndex::new(db.clone(), &proj.id, &sid);
+            handles.push(tokio::spawn(async move {
+                live.prompt_sent(&format!("prompt {w}"), "default", "", "fake");
+                for step in 1..=15 {
+                    let msg = serde_json::json!({
+                        "type": "assistant",
+                        "seq_id": step,
+                        "uuid": format!("u-{w}-{step}"),
+                        "message": {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": format!("chunk {w}:{step}")}]
+                        }
+                    });
+                    live.line(&msg).await;
+                }
+                let res = serde_json::json!({
+                    "type": "result",
+                    "seq_id": 16,
+                    "subtype": "success",
+                    "duration_ms": 120,
+                    "total_cost_usd": 0.01
+                });
+                live.line(&res).await;
+            }));
+        }
+
+        for h in handles {
+            h.await.expect("writer task panicked");
+        }
+
+        let total: i64 = db
+            .read(&Scope::read(proj.id.clone()), |c| {
+                Ok(c.query_row(
+                    "select count(*) from messages where seq_id is not null",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(total, 45, "all 3x15 seq_id messages must be persisted cleanly");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Watcher must skip sessions marked live so LiveIndex remains the sole SQLite writer.
+    #[tokio::test]
+    async fn watcher_skips_live_sessions() {
+        let dir = std::env::temp_dir().join(format!("kiri-live-skip-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("index.sqlite3")).expect("open");
+        let proj = db
+            .read(&Scope::root(), |c| {
+                Ok(projects::open_project(c, "C:/kiri-live-skip", "skip")?)
+            })
+            .unwrap();
+        let scope = Scope::write_all(Scope::read(proj.id.clone()));
+        db.write(&scope, |tx| {
+            history::upsert_session(
+                tx,
+                &proj.id,
+                None,
+                "live-1",
+                None,
+                "fake",
+                None,
+                "default",
+                "t.jsonl",
+                None,
+                None,
+            )
+        })
+        .unwrap();
+
+        let transcript = dir.join("live-1.jsonl");
+        std::fs::write(
+            &transcript,
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+        )
+        .unwrap();
+
+        let watcher = Watcher::new();
+        watcher
+            .register(transcript.clone(), "live-1".into(), proj.id.clone(), 0)
+            .await;
+        watcher.mark_live("live-1").await;
+        watcher.tick(&db).await;
+
+        let count_while_live: i64 = db
+            .read(&Scope::root(), |c| {
+                Ok(c.query_row(
+                    "select count(*) from messages where session_id = 'live-1'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(count_while_live, 0, "live session must not be double-indexed by watcher");
+
+        watcher.unmark_live("live-1").await;
+        watcher.tick(&db).await;
+        let count_after_unmark: i64 = db
+            .read(&Scope::root(), |c| {
+                Ok(c.query_row(
+                    "select count(*) from messages where session_id = 'live-1'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(count_after_unmark, 1, "unmarked session must recover via watcher");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

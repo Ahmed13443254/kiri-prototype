@@ -225,6 +225,212 @@ async fn sync_rules_to_engine(host: &Arc<Host>, project_id: &str) {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageAttachment {
+    pub sha256: String,
+    pub mime_type: String,
+}
+
+struct TempFileGuard(std::path::PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn safe_git_cmd() -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    let keep: Vec<(&str, String)> = [
+        "PATH", "HOME", "USERPROFILE", "TEMP", "TMP", "LANG", "TERM",
+        "SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR",
+    ]
+    .iter()
+    .filter_map(|k| std::env::var(k).ok().map(|v| (*k, v)))
+    .collect();
+    cmd.env_clear();
+    for (k, v) in keep {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+pub(crate) async fn spawn_child_wired(
+    host: &Arc<Host>,
+    id: &str,
+    project_id: &str,
+    workdir: &str,
+    transcript: &std::path::Path,
+    extra: &[String],
+    resource_dir: Option<&std::path::Path>,
+    provider_id: Option<&str>,
+    permission_mode: &str,
+) -> Result<Arc<EngineChild>, String> {
+    let db = host.db.clone();
+    let provider = {
+        let scope = Scope::root();
+        let pid_opt = provider_id.map(str::to_string).or_else(|| {
+            db.read(&scope, |c| Ok(crate::db::providers::active_id(c)))
+                .unwrap_or(None)
+        });
+        db.read(&scope, |c| match pid_opt {
+            Some(pid) => Ok(crate::db::providers::get(c, &pid)?),
+            None => Ok(crate::db::providers::active(c)?),
+        })
+        .map_err(|e| e.to_string())?
+    };
+
+    let child = EngineChild::spawn(id, workdir, extra, resource_dir, provider.as_ref())
+        .map_err(|e| e.to_string())?;
+
+    let live = crate::engine::ingester::LiveIndex::new(db.clone(), project_id, id);
+    if let Ok(mut l) = host.live.lock() {
+        l.insert(id.to_string(), live.clone());
+    }
+    let mut rx = child.events.subscribe();
+    let tx = host.events.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Ok(ev) = rx.recv().await {
+            live.line(&ev.line).await;
+            if tx.send(ev).is_err() {
+                break;
+            }
+        }
+    });
+
+    host.insert_child(id, child.clone()).await;
+    host.watcher
+        .register(transcript.to_path_buf(), id.to_string(), project_id.to_string(), 0)
+        .await;
+
+    let init_child = child.clone();
+    let events = host.events.clone();
+    let sid = id.to_string();
+    let mode = permission_mode.to_string();
+    tauri::async_runtime::spawn(async move {
+        match init_child
+            .request(
+                "initialize",
+                json!({
+                    "clientInfo": {"name": "kiri", "version": env!("CARGO_PKG_VERSION")},
+                    "permissionMode": mode,
+                }),
+                Duration::from_secs(5),
+            )
+            .await
+        {
+            Ok(reply) => {
+                let inner = reply.get("response").cloned().unwrap_or(reply);
+                let mut obj = inner.as_object().cloned().unwrap_or_default();
+                obj.insert("type".into(), json!("system"));
+                obj.insert("subtype".into(), json!("init"));
+                obj.insert("session_id".into(), json!(sid));
+                let _ = events.send(crate::engine::child::EngineEvent {
+                    session_id: sid.clone(),
+                    line: Value::Object(obj),
+                });
+            }
+            Err(e) => eprintln!("[kiri] initialize: {e}"),
+        }
+    });
+
+    Ok(child)
+}
+
+/// Return a live `EngineChild` for `session_id`, transparently resuming it
+/// from SQLite if it was hibernated due to idle timeout.
+pub async fn ensure_live_child(
+    host: &Arc<Host>,
+    session_id: &str,
+    resource_dir: Option<&std::path::Path>,
+) -> Result<Arc<EngineChild>, String> {
+    if let Some(child) = host.child(session_id).await {
+        return Ok(child);
+    }
+
+    let row: Option<(String, String, String, String, String, String)> = {
+        let scope = Scope::root();
+        host.db
+            .read(&scope, |c| {
+                Ok(c.query_row(
+                    "select s.project_id, s.model, coalesce(s.effort, ''), s.permission_mode, s.transcript_path, p.path
+                       from sessions s
+                       join projects p on p.id = s.project_id
+                      where s.id = ?1",
+                    [session_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    },
+                )
+                .ok())
+            })
+            .map_err(|e| e.to_string())?
+    };
+
+    let Some((project_id, model, effort, mode, transcript_path, workdir)) = row else {
+        return Err(format!("no live engine for session {session_id}"));
+    };
+
+    let resume_arg = if !transcript_path.is_empty() && std::path::Path::new(&transcript_path).exists() {
+        transcript_path.clone()
+    } else {
+        session_id.to_string()
+    };
+
+    let mut extra = vec![
+        "--resume".to_string(),
+        resume_arg,
+        "--model".to_string(),
+        model,
+        "--permission-mode".to_string(),
+        mode.clone(),
+    ];
+    if !effort.trim().is_empty() {
+        extra.push("--effort".into());
+        extra.push(effort);
+    }
+
+    let transcript_pb = if transcript_path.is_empty() {
+        crate::db::projects_dir()
+            .join(crate::engine::ingester::slug(std::path::Path::new(&workdir)))
+            .join(format!("{session_id}.jsonl"))
+    } else {
+        std::path::PathBuf::from(&transcript_path)
+    };
+
+    let child = spawn_child_wired(
+        host,
+        session_id,
+        &project_id,
+        &workdir,
+        &transcript_pb,
+        &extra,
+        resource_dir,
+        None,
+        &mode,
+    )
+    .await?;
+
+    let pid = child.pid.map(|p| p as i64).unwrap_or(0);
+    let _ = host.db.write(&Scope::root(), |tx| {
+        tx.execute(
+            "update sessions set pid = ?1, status = 'active', ended_at = null where id = ?2",
+            rusqlite::params![pid, session_id],
+        )?;
+        Ok(())
+    });
+
+    Ok(child)
+}
+
 #[tauri::command]
 pub async fn spawn_session(
     app: AppHandle,
@@ -308,53 +514,19 @@ pub async fn spawn_session(
     }
 
     let resource_dir = app.path().resource_dir().ok();
-    // Which endpoint this session talks to. `provider_id` lets the renderer pin
-    // a provider for one session; otherwise the installation's active provider
-    // applies. Read under the db lock and dropped before spawning, so a
-    // keychain round-trip never happens while the connection is held.
-    let provider = {
-        let scope = Scope::root();
-        let id = provider_id
-            .clone()
-            .or_else(|| {
-                db.read(&scope, |c| Ok(crate::db::providers::active_id(c)))
-                    .unwrap_or(None)
-            });
-        db.read(&scope, |c| match id {
-            Some(pid) => Ok(crate::db::providers::get(c, &pid)?),
-            None => Ok(crate::db::providers::active(c)?),
-        })
-        .map_err(|e| e.to_string())?
-    };
-    let child = EngineChild::spawn(
+    let mode = permission_mode.clone().unwrap_or_else(|| "default".to_string());
+    let child = spawn_child_wired(
+        &host,
         &id,
+        &project_id,
         &workdir,
+        &transcript,
         &extra,
         resource_dir.as_deref(),
-        provider.as_ref(),
+        provider_id.as_deref(),
+        &mode,
     )
-    .map_err(|e| e.to_string())?;
-
-    // A fresh subscription for this host's pump: the engine stream reaches the
-    // renderer as soon as the child exists, `system:init` included. The same
-    // reader feeds the live index, so a message is in SQLite the moment it is
-    // on the wire -- the file tailer only backfills what this process missed.
-    let live = crate::engine::ingester::LiveIndex::new(db.clone(), &project_id, &id);
-    if let Ok(mut l) = host.live.lock() {
-        l.insert(id.clone(), live.clone());
-    }
-    let mut rx = child.events.subscribe();
-    let tx = host.events.clone();
-    tauri::async_runtime::spawn(async move {
-        while let Ok(ev) = rx.recv().await {
-            live.line(&ev.line).await;
-            if tx.send(ev).is_err() {
-                break;
-            }
-        }
-    });
-
-    host.insert_child(&id, child.clone()).await;
+    .await?;
 
     // The session row is written before the first prompt, so a GUI crash during
     // spawn still leaves a session that can be reopened.
@@ -369,7 +541,7 @@ pub async fn spawn_session(
             None,
             model.as_deref().unwrap_or("claude-opus-5-5"),
             effort.as_deref(),
-            permission_mode.as_deref().unwrap_or("default"),
+            &mode,
             &transcript.to_string_lossy(),
             Some(pid),
             fork_of.as_deref(),
@@ -377,41 +549,6 @@ pub async fn spawn_session(
         Ok(())
     })
     .map_err(|e| e.to_string())?;
-
-    host.watcher
-        .register(transcript.clone(), id.clone(), project_id.clone(), 0)
-        .await;
-
-    let init_child = child.clone();
-    let events = host.events.clone();
-    let sid = id.clone();
-    let mode = permission_mode.clone().unwrap_or_else(|| "default".to_string());
-    tauri::async_runtime::spawn(async move {
-        match init_child
-            .request(
-                "initialize",
-                json!({
-                    "clientInfo": {"name": "kiri", "version": env!("CARGO_PKG_VERSION")},
-                    "permissionMode": mode,
-                }),
-                Duration::from_secs(5),
-            )
-            .await
-        {
-            Ok(reply) => {
-                let inner = reply.get("response").cloned().unwrap_or(reply);
-                let mut obj = inner.as_object().cloned().unwrap_or_default();
-                obj.insert("type".into(), json!("system"));
-                obj.insert("subtype".into(), json!("init"));
-                obj.insert("session_id".into(), json!(sid));
-                let _ = events.send(crate::engine::child::EngineEvent {
-                    session_id: sid.clone(),
-                    line: Value::Object(obj),
-                });
-            }
-            Err(e) => eprintln!("[kiri] initialize: {e}"),
-        }
-    });
 
     let _ = app.emit(
         "engine://spawned",
@@ -423,21 +560,15 @@ pub async fn spawn_session(
 
 #[tauri::command]
 pub async fn send_prompt(
+    app: AppHandle,
     session_id: String,
     text: String,
+    images: Option<Vec<ImageAttachment>>,
     host: State<'_, Arc<Host>>,
 ) -> Result<(), String> {
-    let child = host
-        .child(&session_id)
-        .await
-        .ok_or_else(|| format!("no live engine for session {session_id}"))?;
+    let resource_dir = app.path().resource_dir().ok();
+    let child = ensure_live_child(&host, &session_id, resource_dir.as_deref()).await?;
 
-    // The turn row opens before the write, so a crash in between still leaves
-    // the prompt in the index to reopen. Mode/effort/model are read from
-    // the session row, not guessed: the turn must attribute what actually ran.
-    // The lookup is by session id, so it carries the root scope (no project
-    // bound); a scope built from the session id would fail registration and
-    // silently return blank attribution.
     let ctx = {
         let scope = Scope::root();
         host.db
@@ -459,7 +590,26 @@ pub async fn send_prompt(
             .ok()
             .flatten()
     };
-    child.send_user_prompt(&text).await.map_err(|e| e.to_string())?;
+
+    if let Some(imgs) = images.as_ref().filter(|v| !v.is_empty()) {
+        let mut blocks = vec![json!({"type": "text", "text": text})];
+        for img in imgs {
+            if !crate::db::checkpoints::is_valid_sha256(&img.sha256) {
+                return Err(format!("invalid image sha256: {}", img.sha256));
+            }
+            blocks.push(json!({
+                "type": "image_blob",
+                "sha256": img.sha256,
+                "mime_type": img.mime_type,
+            }));
+        }
+        child
+            .send_user_blocks(blocks)
+            .await
+            .map_err(|e| e.to_string())?;
+    } else {
+        child.send_user_prompt(&text).await.map_err(|e| e.to_string())?;
+    }
 
     if let Ok(live) = host.live.lock() {
         if let Some(l) = live.get(&session_id) {
@@ -604,14 +754,13 @@ pub async fn answer_permission(
 
 #[tauri::command]
 pub async fn set_permission_mode(
+    app: AppHandle,
     session_id: String,
     mode: String,
     host: State<'_, Arc<Host>>,
 ) -> Result<(), String> {
-    let child = host
-        .child(&session_id)
-        .await
-        .ok_or_else(|| format!("no live engine for session {session_id}"))?;
+    let resource_dir = app.path().resource_dir().ok();
+    let child = ensure_live_child(&host, &session_id, resource_dir.as_deref()).await?;
     child
         .request("setPermissionMode", json!({"mode": mode}), Duration::from_secs(10))
         .await
@@ -629,15 +778,14 @@ pub async fn set_permission_mode(
 
 #[tauri::command]
 pub async fn set_model(
+    app: AppHandle,
     session_id: String,
     model: String,
     effort: Option<String>,
     host: State<'_, Arc<Host>>,
 ) -> Result<(), String> {
-    let child = host
-        .child(&session_id)
-        .await
-        .ok_or_else(|| format!("no live engine for session {session_id}"))?;
+    let resource_dir = app.path().resource_dir().ok();
+    let child = ensure_live_child(&host, &session_id, resource_dir.as_deref()).await?;
     child
         .request(
             "setModel",
@@ -658,11 +806,13 @@ pub async fn set_model(
 }
 
 #[tauri::command]
-pub async fn context_usage(session_id: String, host: State<'_, Arc<Host>>) -> Result<Value, String> {
-    let child = host
-        .child(&session_id)
-        .await
-        .ok_or_else(|| format!("no live engine for session {session_id}"))?;
+pub async fn context_usage(
+    app: AppHandle,
+    session_id: String,
+    host: State<'_, Arc<Host>>,
+) -> Result<Value, String> {
+    let resource_dir = app.path().resource_dir().ok();
+    let child = ensure_live_child(&host, &session_id, resource_dir.as_deref()).await?;
     let reply = child
         .request("getContextUsage", json!({}), Duration::from_secs(15))
         .await
@@ -671,11 +821,13 @@ pub async fn context_usage(session_id: String, host: State<'_, Arc<Host>>) -> Re
 }
 
 #[tauri::command]
-pub async fn compact_session(session_id: String, host: State<'_, Arc<Host>>) -> Result<Value, String> {
-    let child = host
-        .child(&session_id)
-        .await
-        .ok_or_else(|| format!("no live engine for session {session_id}"))?;
+pub async fn compact_session(
+    app: AppHandle,
+    session_id: String,
+    host: State<'_, Arc<Host>>,
+) -> Result<Value, String> {
+    let resource_dir = app.path().resource_dir().ok();
+    let child = ensure_live_child(&host, &session_id, resource_dir.as_deref()).await?;
     let reply = child
         .request("compact", json!({}), Duration::from_secs(60))
         .await
@@ -1605,4 +1757,635 @@ pub async fn save_extension(
 
     sync_rules_to_engine(&host, &project_id).await;
     Ok(json!({"ok": true, "path": created_path.to_string_lossy()}))
+}
+
+#[tauri::command]
+pub async fn rename_session(
+    project_id: String,
+    session_id: String,
+    title: String,
+    host: State<'_, Arc<Host>>,
+) -> Result<(), String> {
+    let scope = Scope::write_all(Scope::read(project_id));
+    host.db
+        .write(&scope, |tx| {
+            history::rename_session(tx, &scope, &session_id, &title)?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn store_image_blob(
+    data_base64: String,
+    mime_type: Option<String>,
+    host: State<'_, Arc<Host>>,
+) -> Result<Value, String> {
+    use base64::Engine as _;
+    let mut inferred_mime = mime_type.unwrap_or_else(|| "image/png".to_string());
+    let payload = if let Some(rest) = data_base64.strip_prefix("data:") {
+        if let Some((hdr, b64)) = rest.split_once(',') {
+            if let Some(mt) = hdr.strip_suffix(";base64") {
+                if !mt.is_empty() {
+                    inferred_mime = mt.to_string();
+                }
+            }
+            b64
+        } else {
+            data_base64.as_str()
+        }
+    } else {
+        data_base64.as_str()
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload.trim())
+        .map_err(|e| format!("invalid image base64: {e}"))?;
+    const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(format!("image exceeds {MAX_IMAGE_BYTES} byte limit"));
+    }
+    let len = bytes.len();
+    let sha = host
+        .db
+        .write(&Scope::root(), |tx| {
+            crate::db::checkpoints::put_image_blob(tx, &bytes)
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "sha256": sha,
+        "mimeType": inferred_mime,
+        "bytes": len,
+    }))
+}
+
+#[tauri::command]
+pub async fn git_diff_scope(
+    project_id: String,
+    scope_kind: String,
+    cwd: Option<String>,
+    host: State<'_, Arc<Host>>,
+) -> Result<Value, String> {
+    let project_path: Option<String> = host
+        .db
+        .read(&Scope::read(project_id.clone()), |c| {
+            Ok(c.query_row("select path from projects where id = ?1", [&project_id], |r| r.get(0)).ok())
+        })
+        .map_err(|e| e.to_string())?;
+    let Some(project_root) = project_path else {
+        return Err(format!("project {project_id} not found"));
+    };
+    let root = cwd
+        .filter(|c| !c.trim().is_empty() && std::path::Path::new(c).is_dir())
+        .unwrap_or(project_root);
+
+    let check = safe_git_cmd()
+        .args(["-C", &root, "rev-parse", "--is-inside-work-tree"])
+        .output();
+    let is_git = check
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+        .unwrap_or(false);
+    if !is_git {
+        return Ok(json!({
+            "isGitRepo": false,
+            "scope": scope_kind,
+            "diff": "",
+            "files": [],
+        }));
+    }
+
+    let (diff_text, numstat_text) = match scope_kind.as_str() {
+        "committed" => {
+            let d = safe_git_cmd()
+                .args(["-C", &root, "show", "HEAD", "--format="])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
+            let s = safe_git_cmd()
+                .args(["-C", &root, "show", "HEAD", "--format=", "--numstat"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
+            (d, s)
+        }
+        "branch" => {
+            let mut base_ref = None;
+            for candidate in ["origin/main", "main", "origin/master", "master"] {
+                let mb = safe_git_cmd()
+                    .args(["-C", &root, "merge-base", candidate, "HEAD"])
+                    .output();
+                if let Ok(out) = mb {
+                    if out.status.success() {
+                        let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        if !sha.is_empty() {
+                            base_ref = Some(sha);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(base) = base_ref {
+                let range = format!("{base}..HEAD");
+                let d = safe_git_cmd()
+                    .args(["-C", &root, "diff", &range])
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                    .unwrap_or_default();
+                let s = safe_git_cmd()
+                    .args(["-C", &root, "diff", "--numstat", &range])
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                    .unwrap_or_default();
+                (d, s)
+            } else {
+                (String::new(), String::new())
+            }
+        }
+        _ => {
+            // "working": capture tracked + untracked via a temporary GIT_INDEX_FILE without modifying .git/index.
+            let temp_idx = TempFileGuard(
+                std::env::temp_dir()
+                    .join(format!("kiri-diff-idx-{}", uuid::Uuid::new_v4().simple())),
+            );
+            let real_idx = std::path::Path::new(&root).join(".git").join("index");
+            if real_idx.exists() {
+                let _ = std::fs::copy(&real_idx, &temp_idx.0);
+            }
+            let _ = safe_git_cmd()
+                .env("GIT_INDEX_FILE", &temp_idx.0)
+                .args(["-C", &root, "add", "-A"])
+                .output();
+            let has_head = safe_git_cmd()
+                .args(["-C", &root, "rev-parse", "--verify", "HEAD"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            let diff_args: Vec<&str> = if has_head {
+                vec!["-C", &root, "diff", "--cached", "HEAD"]
+            } else {
+                vec!["-C", &root, "diff", "--cached"]
+            };
+            let stat_args: Vec<&str> = if has_head {
+                vec!["-C", &root, "diff", "--cached", "--numstat", "HEAD"]
+            } else {
+                vec!["-C", &root, "diff", "--cached", "--numstat"]
+            };
+            let d = safe_git_cmd()
+                .env("GIT_INDEX_FILE", &temp_idx.0)
+                .args(&diff_args)
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
+            let s = safe_git_cmd()
+                .env("GIT_INDEX_FILE", &temp_idx.0)
+                .args(&stat_args)
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
+            (d, s)
+        }
+    };
+
+    let files: Vec<Value> = numstat_text
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let add = parts.next()?.parse::<i64>().unwrap_or(0);
+            let del = parts.next()?.parse::<i64>().unwrap_or(0);
+            let path = parts.next()?.trim();
+            if path.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "path": path,
+                "additions": add,
+                "deletions": del,
+            }))
+        })
+        .collect();
+
+    Ok(json!({
+        "isGitRepo": true,
+        "scope": scope_kind,
+        "diff": diff_text,
+        "files": files,
+    }))
+}
+
+#[tauri::command]
+pub async fn list_cron_jobs(
+    project_id: String,
+    host: State<'_, Arc<Host>>,
+) -> Result<Value, String> {
+    let scope = Scope::read(project_id.clone());
+    let rows = host
+        .db
+        .read(&scope, |c| crate::db::background::list_crons(c, &project_id))
+        .map_err(|e| e.to_string())?;
+    Ok(Value::Array(rows))
+}
+
+#[tauri::command]
+pub async fn create_cron_job(
+    project_id: String,
+    cron: String,
+    prompt: String,
+    session_id: Option<String>,
+    recurring: Option<bool>,
+    use_worktree: Option<bool>,
+    host: State<'_, Arc<Host>>,
+) -> Result<Value, String> {
+    let cron_trimmed = cron.trim();
+    if cron_trimmed.is_empty() || prompt.trim().is_empty() {
+        return Err("cron schedule and prompt are required".into());
+    }
+    let scope = Scope::write_all(Scope::read(project_id.clone()));
+    let id = host
+        .db
+        .write(&scope, |tx| {
+            let resolved_sid = if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+                sid
+            } else {
+                let existing: Option<String> = tx
+                    .query_row(
+                        "select id from sessions where project_id = ?1 order by updated_at desc limit 1",
+                        [&project_id],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if let Some(s) = existing {
+                    s
+                } else {
+                    let sys_sid = format!("cron-seed-{}", uuid::Uuid::new_v4().simple());
+                    let path: String = tx
+                        .query_row("select path from projects where id = ?1", [&project_id], |r| r.get(0))
+                        .unwrap_or_else(|_| ".".to_string());
+                    let tp = crate::db::projects_dir()
+                        .join(crate::engine::ingester::slug(std::path::Path::new(&path)))
+                        .join(format!("{sys_sid}.jsonl"));
+                    history::upsert_session(
+                        tx,
+                        &project_id,
+                        None,
+                        &sys_sid,
+                        Some("Cron Runner"),
+                        "claude-opus-5-5",
+                        None,
+                        "default",
+                        &tp.to_string_lossy(),
+                        None,
+                        None,
+                    )?;
+                    sys_sid
+                }
+            };
+            crate::db::background::add_cron_for_project(
+                tx,
+                &project_id,
+                &resolved_sid,
+                cron_trimmed,
+                prompt.trim(),
+                recurring.unwrap_or(true),
+                use_worktree.unwrap_or(false),
+            )
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "id": id }))
+}
+
+#[tauri::command]
+pub async fn toggle_cron_job(
+    id: String,
+    enabled: bool,
+    host: State<'_, Arc<Host>>,
+) -> Result<(), String> {
+    host.db
+        .write(&Scope::root(), |tx| {
+            crate::db::background::toggle_cron(tx, &id, enabled)
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_cron_job(
+    id: String,
+    host: State<'_, Arc<Host>>,
+) -> Result<(), String> {
+    host.db
+        .write(&Scope::root(), |tx| {
+            tx.execute("delete from cron_jobs where id = ?1", [&id])?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_v2_config(
+    project_id: String,
+    section: String,
+    host: State<'_, Arc<Host>>,
+) -> Result<Value, String> {
+    let scope = Scope::read(project_id.clone());
+    let raw: Option<String> = host
+        .db
+        .read(&scope, |c| {
+            Ok(c.query_row(
+                "select json from v2_project_configs where project_id = ?1 and section = ?2",
+                rusqlite::params![project_id, section],
+                |r| r.get(0),
+            )
+            .ok())
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(raw
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({})))
+}
+
+#[tauri::command]
+pub async fn save_v2_config(
+    project_id: String,
+    section: String,
+    config: Value,
+    host: State<'_, Arc<Host>>,
+) -> Result<(), String> {
+    let allowed = matches!(
+        section.as_str(),
+        "model_routing" | "auto_approve_matrix" | "sandbox_config" | "guardrails_config"
+    );
+    if !allowed {
+        return Err(format!("invalid v2 config section: {section}"));
+    }
+    let json_str = serde_json::to_string(&config).map_err(|e| e.to_string())?;
+    let scope = Scope::write_all(Scope::read(project_id.clone()));
+    host.db
+        .write(&scope, |tx| {
+            tx.execute(
+                "insert into v2_project_configs (project_id, section, json, updated_at)
+                 values (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+                 on conflict (project_id, section) do update set
+                   json = excluded.json,
+                   updated_at = excluded.updated_at",
+                rusqlite::params![project_id, section, json_str],
+            )?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+
+    // Sync non-secret configuration into `.kiri/settings.local.json` and reinitialize live engines.
+    let project_path: Option<String> = host
+        .db
+        .read(&Scope::read(project_id.clone()), |c| {
+            Ok(c.query_row("select path from projects where id = ?1", [&project_id], |r| r.get(0)).ok())
+        })
+        .ok()
+        .flatten();
+    if let Some(path) = project_path {
+        let settings_path = std::path::Path::new(&path).join(".kiri").join("settings.local.json");
+        let mut root: Value = std::fs::read_to_string(&settings_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({}));
+        let settings_key = match section.as_str() {
+            "model_routing" => "modelRouting",
+            "auto_approve_matrix" => "autoApproveMatrix",
+            "sandbox_config" => "sandbox",
+            "guardrails_config" => "guardrails",
+            other => other,
+        };
+        if let Some(obj) = root.as_object_mut() {
+            obj.insert(settings_key.into(), config);
+            if let Some(parent) = settings_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+            let rendered = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+            std::fs::write(&settings_path, rendered)
+                .map_err(|e| format!("failed to write {}: {e}", settings_path.display()))?;
+        }
+        sync_rules_to_engine(&host, &project_id).await;
+    }
+
+    Ok(())
+}
+
+fn project_root_for(host: &Arc<Host>, project_id: &str) -> Result<String, String> {
+    let path: Option<String> = host
+        .db
+        .read(&Scope::read(project_id.to_string()), |c| {
+            Ok(c.query_row("select path from projects where id = ?1", [project_id], |r| r.get(0)).ok())
+        })
+        .map_err(|e| e.to_string())?;
+    path.ok_or_else(|| format!("project {project_id} not found"))
+}
+
+#[tauri::command]
+pub async fn search_workspace_symbols(
+    project_id: String,
+    query: String,
+    cwd: Option<String>,
+    host: State<'_, Arc<Host>>,
+) -> Result<Value, String> {
+    let base = project_root_for(&host, &project_id)?;
+    let dir = cwd
+        .filter(|s| !s.trim().is_empty() && std::path::Path::new(s).is_dir())
+        .unwrap_or(base);
+    let res = crate::indexer::search_workspace(std::path::Path::new(&dir), &query, 30);
+    serde_json::to_value(res).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn pty_spawn(
+    app: AppHandle,
+    project_id: String,
+    cwd: Option<String>,
+    rows: Option<u16>,
+    cols: Option<u16>,
+    host: State<'_, Arc<Host>>,
+) -> Result<Value, String> {
+    let base = project_root_for(&host, &project_id)?;
+    let dir = cwd
+        .filter(|s| !s.trim().is_empty() && std::path::Path::new(s).is_dir())
+        .unwrap_or(base);
+    let pty_id = host
+        .pty
+        .spawn(app, std::path::Path::new(&dir), rows.unwrap_or(24), cols.unwrap_or(80))
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "ptyId": pty_id, "cwd": dir }))
+}
+
+#[tauri::command]
+pub async fn pty_write(
+    pty_id: String,
+    data: String,
+    host: State<'_, Arc<Host>>,
+) -> Result<(), String> {
+    host.pty.write(&pty_id, &data).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn pty_resize(
+    pty_id: String,
+    rows: u16,
+    cols: u16,
+    host: State<'_, Arc<Host>>,
+) -> Result<(), String> {
+    host.pty.resize(&pty_id, rows, cols).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn pty_kill(
+    pty_id: String,
+    host: State<'_, Arc<Host>>,
+) -> Result<(), String> {
+    host.pty.kill(&pty_id).map_err(|e| e.to_string())
+}
+
+fn parse_porcelain_worktrees(raw: &str, main_root: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let main_norm = std::path::Path::new(main_root)
+        .canonicalize()
+        .unwrap_or_else(|_| std::path::PathBuf::from(main_root));
+    let mut path = String::new();
+    let mut head = String::new();
+    let mut branch = String::new();
+    let mut bare = false;
+
+    let push_entry = |out: &mut Vec<Value>, p: &str, h: &str, b: &str, is_bare: bool| {
+        if p.is_empty() {
+            return;
+        }
+        let p_norm = std::path::Path::new(p)
+            .canonicalize()
+            .unwrap_or_else(|_| std::path::PathBuf::from(p));
+        out.push(json!({
+            "path": p,
+            "head": h,
+            "branch": b.strip_prefix("refs/heads/").unwrap_or(b),
+            "bare": is_bare,
+            "isMain": p_norm == main_norm,
+        }));
+    };
+
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            push_entry(&mut out, &path, &head, &branch, bare);
+            path.clear();
+            head.clear();
+            branch.clear();
+            bare = false;
+            continue;
+        }
+        if let Some(v) = t.strip_prefix("worktree ") {
+            path = v.trim().to_string();
+        } else if let Some(v) = t.strip_prefix("HEAD ") {
+            head = v.trim().to_string();
+        } else if let Some(v) = t.strip_prefix("branch ") {
+            branch = v.trim().to_string();
+        } else if t == "bare" {
+            bare = true;
+        }
+    }
+    push_entry(&mut out, &path, &head, &branch, bare);
+    out
+}
+
+#[tauri::command]
+pub async fn list_worktrees(
+    project_id: String,
+    host: State<'_, Arc<Host>>,
+) -> Result<Value, String> {
+    let root = project_root_for(&host, &project_id)?;
+    let out = safe_git_cmd()
+        .args(["-C", &root, "worktree", "list", "--porcelain"])
+        .output();
+    match out {
+        Ok(res) if res.status.success() => {
+            let raw = String::from_utf8_lossy(&res.stdout);
+            Ok(json!({
+                "isGitRepo": true,
+                "worktrees": parse_porcelain_worktrees(&raw, &root),
+            }))
+        }
+        _ => Ok(json!({
+            "isGitRepo": false,
+            "worktrees": [],
+        })),
+    }
+}
+
+#[tauri::command]
+pub async fn create_worktree(
+    project_id: String,
+    branch: String,
+    base_ref: Option<String>,
+    host: State<'_, Arc<Host>>,
+) -> Result<Value, String> {
+    let root = project_root_for(&host, &project_id)?;
+    let b = branch.trim();
+    if b.is_empty() || b.contains("..") || b.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("invalid branch name".into());
+    }
+    let safe_slug: String = b
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let wt_dir = crate::db::kiri_home().join("worktrees").join(format!(
+        "{}-{}-{}",
+        &project_id.chars().take(8).collect::<String>(),
+        safe_slug,
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    ));
+    if let Some(parent) = wt_dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let wt_str = wt_dir.to_string_lossy().to_string();
+    let mut args = vec!["-C", &root, "worktree", "add", "-b", b, &wt_str];
+    let base_owned = base_ref.unwrap_or_default();
+    if !base_owned.trim().is_empty() {
+        args.push(base_owned.trim());
+    }
+    let out = safe_git_cmd()
+        .args(&args)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(json!({
+        "path": wt_str,
+        "branch": b,
+    }))
+}
+
+#[tauri::command]
+pub async fn remove_worktree(
+    project_id: String,
+    path: String,
+    force: Option<bool>,
+    host: State<'_, Arc<Host>>,
+) -> Result<(), String> {
+    let root = project_root_for(&host, &project_id)?;
+    let root_canon = std::path::Path::new(&root)
+        .canonicalize()
+        .unwrap_or_else(|_| std::path::PathBuf::from(&root));
+    let target_canon = std::path::Path::new(&path)
+        .canonicalize()
+        .unwrap_or_else(|_| std::path::PathBuf::from(&path));
+    if target_canon == root_canon {
+        return Err("cannot remove the main repository worktree".into());
+    }
+    let mut args = vec!["-C", &root, "worktree", "remove"];
+    if force.unwrap_or(false) {
+        args.push("--force");
+    }
+    args.push(&path);
+    let out = safe_git_cmd()
+        .args(&args)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
 }
